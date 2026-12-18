@@ -1,1 +1,1485 @@
+# -*- coding: utf-8 -*-
+"""
+Quill — Telegram-бот публикаций (стихи, заметки, идеи, книги).
+Установка:  pip install -U aiogram
+Токен:      переменная окружения BOT_TOKEN
+База:       quill.db (SQLite) — пользователи, посты, книги, части, ссылки, лайки, подписки, жалобы
+"""
+import asyncio
+import html
+import logging
+import os
+import random
+import re
+import shutil
+import sqlite3
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
 
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.filters import Command, CommandObject, CommandStart, Filter
+from aiogram.types import (BufferedInputFile, CallbackQuery, ChatMemberUpdated, FSInputFile,
+                           InlineKeyboardButton, InlineKeyboardMarkup, Message)
+
+TOKEN = os.getenv("BOT_TOKEN")
+DB_PATH = os.getenv("DB_PATH", "quill.db")
+SEED_ADMINS = {6977407005, 5068550043}
+TZ = timezone(timedelta(hours=3))          # время в постах (МСК)
+BTN_EMOJI = True                           # премиум-эмодзи в кнопках
+PAGE = 6
+POST_COOLDOWN = 120                        # публиковать раз в 2 мин
+ALIAS_COOLDOWN = 3600                      # псевдоним раз в 1 час
+WORD_LIMIT = 250
+logging.basicConfig(level=logging.INFO)
+
+# ----------------------------------------------------------------- эмодзи
+EMO = {
+    "new": (5413847156106764055, "➕"), "recs": (5411333870094163329, "📚"),
+    "support": (5411204144901953570, "💬"), "stats": (5411395283831527574, "📊"),
+    "settings": (5411127204857812990, "⚙️"),
+    "poem": (5413764443626576622, "📜"), "note": (5413637948249775643, "📝"),
+    "idea": (5411418403640484720, "💡"), "book": (5411515199318431537, "📖"),
+    "plus": (5413847156106764055, "➕"), "edit": (5413637948249775643, "✏️"),
+    "left": (5413728889887298622, "◀️"), "right": (5411389386841430904, "▶️"),
+    "subs": (5413844214054166858, "👥"), "clock": (5411444087544913716, "🕐"),
+    "none": (5413742401854414450, "❔"), "review": (5413362048140613250, "⏳"),
+    "verified": (5411359377904934337, "✅"), "premium": (5211137245335034133, "⭐"),
+    "like": (5413526433718904205, "❤️"), "follow": (5413844214054166858, "🔔"),
+    "report": (5411101937565214389, "🚩"), "delete": (5411218378423575851, "🗑"),
+    "admindel": (5411532233158726966, "🚫"), "start": (5226512880362332956, "✨"),
+}
+KINDS = {"poem": "Стих", "note": "Заметка", "idea": "Идея", "book": "Книга"}
+ST = {"none": "Автор не проверен", "review": "Автор на проверке",
+      "verified": "Верифицирован платформой", "premium": "Премиум писатель"}
+MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля",
+          "августа", "сентября", "октября", "ноября", "декабря"]
+CAPTCHA_EMOJI = ["🍎", "🍌", "🍇", "🍉", "🍓", "🍒", "🍑", "🥝", "🍍", "🥕", "🌽", "🍄",
+                 "🌸", "⭐", "🔥", "🐶", "🐱", "🐼", "🦊", "🚗", "✈️", "⚽", "🎸", "🎁"]
+MAIN_TEXT = ("Добро пожаловать в Quill!\n\n"
+             "Здесь вы можете набирать аудиторию читателей, выкладывать стихи, заметки, идеи и так далее")
+
+
+def E(k):
+    i, fb = EMO[k]
+    return f'<tg-emoji emoji-id="{i}">{fb}</tg-emoji>'
+
+
+def B(text, cb=None, e=None, url=None):
+    kw = {}
+    if e and BTN_EMOJI:
+        kw["icon_custom_emoji_id"] = str(EMO[e][0])
+    return InlineKeyboardButton(text=text, callback_data=cb, url=url, **kw)
+
+
+def back(cb):
+    return [B("Назад", cb, "left")]
+
+
+def esc(s):
+    return html.escape(str(s if s is not None else ""))
+
+
+def now():
+    return int(time.time())
+
+
+def fdate(ts):
+    d = datetime.fromtimestamp(ts, TZ)
+    return f"{d.day} {MONTHS[d.month - 1]} {d:%H:%M:%S} {d.year} год"
+
+
+# ----------------------------------------------------------------- база
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users(
+  id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, alias TEXT, alias_ts INTEGER DEFAULT 0,
+  joined INTEGER, last_seen INTEGER, last_post INTEGER DEFAULT 0, status TEXT DEFAULT 'none',
+  banned INTEGER DEFAULT 0, ban_reason TEXT, mute_until INTEGER DEFAULT 0, warns INTEGER DEFAULT 0,
+  blocked INTEGER DEFAULT 0, captcha_ok INTEGER DEFAULT 0, captcha_failed INTEGER DEFAULT 0,
+  unban_req INTEGER DEFAULT 0, menu_id INTEGER DEFAULT 0, last_support INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS books(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, author INTEGER, title TEXT, url TEXT, created INTEGER);
+CREATE TABLE IF NOT EXISTS parts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, book_id INTEGER, ord INTEGER, label TEXT, text TEXT, created INTEGER);
+CREATE TABLE IF NOT EXISTS posts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, author INTEGER, kind TEXT, title TEXT, label TEXT, text TEXT,
+  url TEXT, book_id INTEGER, part_id INTEGER, created INTEGER, deleted INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS likes(post_id INTEGER, user_id INTEGER, PRIMARY KEY(post_id, user_id));
+CREATE TABLE IF NOT EXISTS like_log(
+  post_id INTEGER, user_id INTEGER, removals INTEGER DEFAULT 0, locked INTEGER DEFAULT 0,
+  PRIMARY KEY(post_id, user_id));
+CREATE TABLE IF NOT EXISTS follows(follower INTEGER, author INTEGER, created INTEGER, PRIMARY KEY(follower, author));
+CREATE TABLE IF NOT EXISTS reports(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, post_id INTEGER, reporter INTEGER, created INTEGER, status TEXT DEFAULT 'open');
+CREATE TABLE IF NOT EXISTS deliveries(post_id INTEGER, chat_id INTEGER, msg_id INTEGER);
+CREATE INDEX IF NOT EXISTS ix_deliv ON deliveries(post_id);
+CREATE INDEX IF NOT EXISTS ix_posts_author ON posts(author);
+"""
+db = None
+
+
+def open_db():
+    global db
+    db = sqlite3.connect(DB_PATH, check_same_thread=False)
+    db.row_factory = sqlite3.Row
+    db.executescript(SCHEMA)
+    db.commit()
+
+
+def q(sql, a=()):
+    return db.execute(sql, a).fetchall()
+
+
+def q1(sql, a=()):
+    return db.execute(sql, a).fetchone()
+
+
+def ex(sql, a=()):
+    c = db.execute(sql, a)
+    db.commit()
+    return c
+
+
+def user(uid):
+    return q1("SELECT * FROM users WHERE id=?", (uid,))
+
+
+def is_admin(uid):
+    return uid in SEED_ADMINS or q1("SELECT 1 FROM admins WHERE id=?", (uid,)) is not None
+
+
+def admin_ids():
+    return set(SEED_ADMINS) | {r["id"] for r in q("SELECT id FROM admins")}
+
+
+def touch(u):
+    t = now()
+    ex("INSERT OR IGNORE INTO users(id,username,first_name,alias,joined,last_seen) VALUES(?,?,?,?,?,?)",
+       (u.id, u.username, u.first_name, (u.first_name or "Автор")[:32], t, t))
+    ex("UPDATE users SET username=?, first_name=?, last_seen=?, blocked=0 WHERE id=?",
+       (u.username, u.first_name, t, u.id))
+    if is_admin(u.id):
+        ex("UPDATE users SET captcha_ok=1 WHERE id=?", (u.id,))
+
+
+def resolve(arg):
+    arg = (arg or "").strip()
+    if arg.lstrip("-").isdigit():
+        return q1("SELECT * FROM users WHERE id=?", (int(arg),))
+    return q1("SELECT * FROM users WHERE lower(username)=?", (arg.lstrip("@").lower(),))
+
+
+# ----------------------------------------------------------------- глобальное состояние
+bot: Bot = None
+dp = Dispatcher()
+adm = Router()
+pending = {}    # uid -> {"act": ...}
+drafts = {}     # uid -> черновик публикации
+nav = {}        # uid -> откуда открыт список книг ("n" / "r")
+search = {}     # uid -> поисковый запрос
+captcha = {}    # uid -> состояние капчи
+mails = {}      # id рассылки -> [(chat, msg)]
+tasks = set()
+
+
+def spawn(coro):
+    t = asyncio.create_task(coro)
+    tasks.add(t)
+    t.add_done_callback(tasks.discard)
+
+
+async def safe_send(chat, text, kb=None):
+    for _ in range(3):
+        try:
+            return await bot.send_message(chat, text, reply_markup=kb)
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+        except TelegramForbiddenError:
+            ex("UPDATE users SET blocked=1 WHERE id=?", (chat,))
+            return None
+        except Exception:
+            return None
+    return None
+
+
+async def notify_admins(text, rows=None):
+    kb = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+    for i in admin_ids():
+        await safe_send(i, text, kb)
+
+
+async def show(uid, text, rows):
+    """Меню не дублируем, а изменяем."""
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    mid = user(uid)["menu_id"]
+    if mid:
+        try:
+            await bot.edit_message_text(text, chat_id=uid, message_id=mid, reply_markup=kb)
+            return
+        except TelegramBadRequest as e:
+            if "not modified" in str(e):
+                return
+        except Exception:
+            pass
+    m = await bot.send_message(uid, text, reply_markup=kb)
+    ex("UPDATE users SET menu_id=? WHERE id=?", (m.message_id, uid))
+
+
+def paged(btns, page, cbp):
+    pages = max(1, -(-len(btns) // PAGE))
+    page = max(0, min(page, pages - 1))
+    rows = [[b] for b in btns[page * PAGE:(page + 1) * PAGE]]
+    if pages > 1:
+        nav_row = []
+        if page > 0:
+            nav_row.append(B("Пред.", f"{cbp}:{page - 1}", "left"))
+        nav_row.append(B(f"{page + 1}/{pages}", "m:noop"))
+        if page < pages - 1:
+            nav_row.append(B("След.", f"{cbp}:{page + 1}", "right"))
+        rows.append(nav_row)
+    return rows
+
+
+# ----------------------------------------------------------------- посты
+def post(pid):
+    r = q1("SELECT * FROM posts WHERE id=?", (pid,))
+    return dict(r) if r else None
+
+
+def subs_count(uid):
+    return q1("SELECT COUNT(*) c FROM follows WHERE author=?", (uid,))["c"]
+
+
+def body(p):
+    if p["kind"] == "book":
+        return f"<b>{esc(p.get('title'))}</b>\n<i>{esc(p.get('label'))}</i>\n\n{esc(p['text'])}"
+    return esc(p["text"])
+
+
+def render(p):
+    a = user(p["author"])
+    st = a["status"] if a and a["status"] in ST else "none"
+    alias = a["alias"] if a else "—"
+    return (f"{E(p['kind'])} <b>{KINDS[p['kind']]}</b>\n\n"
+            f"Автор: <b>{esc(alias)}</b>\n\n"
+            f"{subs_count(p['author']):,} {E('subs')}\n\n"
+            f"{body(p)}\n\n"
+            f"{E('clock')} {fdate(p['created'])}\n\n"
+            f"{E(st)} {ST[st]}")
+
+
+def post_kb(p, v):
+    pid = p["id"]
+    n = q1("SELECT COUNT(*) c FROM likes WHERE post_id=?", (pid,))["c"]
+    liked = q1("SELECT 1 FROM likes WHERE post_id=? AND user_id=?", (pid, v))
+    mine = p["author"] == v
+    rows = []
+    if p.get("url"):
+        rows.append([B("Читать в Telegraph", url=p["url"])])
+    like_text = ("Лайк " + str(n)) if n else "Лайк"
+    rows.append([B(like_text + (" ✓" if liked else ""), f"p:l:{pid}", "like")])
+    if not mine:
+        f = q1("SELECT 1 FROM follows WHERE follower=? AND author=?", (v, p["author"]))
+        rows.append([B("Отписаться" if f else "Подписаться на автора", f"p:f:{pid}", "follow")])
+    r3 = []
+    if not mine:
+        r3.append(B("Пожаловаться", f"p:r:{pid}", "report"))
+    if mine or is_admin(v):
+        r3.append(B("Удалить", f"p:d:{pid}", "delete"))
+    if r3:
+        rows.append(r3)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def can_publish(uid):
+    u = user(uid)
+    if u["mute_until"] > now():
+        return "Вы заглушены до " + fdate(u["mute_until"])
+    left = POST_COOLDOWN - (now() - u["last_post"])
+    if left > 0:
+        return f"Публиковать можно раз в 2 минуты. Подождите {left} сек."
+    return None
+
+
+def publish(uid, kind, text, title=None, label=None, url=None, book_id=None, part_id=None):
+    c = ex("INSERT INTO posts(author,kind,title,label,text,url,book_id,part_id,created) VALUES(?,?,?,?,?,?,?,?,?)",
+           (uid, kind, title, label, text, url, book_id, part_id, now()))
+    ex("UPDATE users SET last_post=? WHERE id=?", (now(), uid))
+    spawn(broadcast(c.lastrowid))
+    return c.lastrowid
+
+
+async def broadcast(pid):
+    p = post(pid)
+    if not p:
+        return
+    text = render(p)
+    followers = {r["follower"] for r in q("SELECT follower FROM follows WHERE author=?", (p["author"],))}
+    ids = [r["id"] for r in q("SELECT id FROM users WHERE captcha_ok=1 AND banned=0 AND blocked=0 AND captcha_failed=0")]
+    ids.sort(key=lambda i: i != p["author"])
+    alias = user(p["author"])["alias"]
+    for uid in ids:
+        cur = q1("SELECT deleted FROM posts WHERE id=?", (pid,))
+        if not cur or cur["deleted"]:
+            break
+        if uid in followers:
+            await safe_send(uid, f"{E('follow')} <b>{esc(alias)}</b>, за которым вы следите, выложил(а) новый пост:")
+        m = await safe_send(uid, text, post_kb(p, uid))
+        if m:
+            ex("INSERT INTO deliveries(post_id,chat_id,msg_id) VALUES(?,?,?)", (pid, uid, m.message_id))
+        await asyncio.sleep(0.05)
+
+
+async def wipe(pid, note):
+    for r in q("SELECT chat_id,msg_id FROM deliveries WHERE post_id=?", (pid,)):
+        for _ in range(2):
+            try:
+                await bot.edit_message_text(f"{E('delete')} {note}", chat_id=r["chat_id"], message_id=r["msg_id"])
+                break
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
+            except Exception:
+                break
+        await asyncio.sleep(0.05)
+
+
+async def remove_post(pid, by_admin=False, note="Публикация удалена"):
+    p = post(pid)
+    if not p:
+        return
+    if by_admin:
+        ex("UPDATE posts SET deleted=2 WHERE id=?", (pid,))
+    else:
+        ex("UPDATE posts SET deleted=1, hidden=1 WHERE id=?", (pid,))
+    ex("UPDATE reports SET status='closed' WHERE post_id=? AND status='open'", (pid,))
+    if by_admin:
+        await safe_send(p["author"], f"{E('admindel')} Ваша публикация #{pid} удалена администратором. "
+                                     f"Она осталась в «Моих записях» — можно изменить и опубликовать заново.")
+    spawn(wipe(pid, note))
+
+
+# ----------------------------------------------------------------- middleware
+class IsAdmin(Filter):
+    async def __call__(self, ev):
+        if isinstance(ev, Message) and ev.chat.type != "private":
+            return False
+        return bool(ev.from_user) and is_admin(ev.from_user.id)
+
+
+class Guard(BaseMiddleware):
+    async def __call__(self, handler, ev, data):
+        u = ev.from_user
+        if u is None or u.is_bot:
+            return
+        if isinstance(ev, Message) and ev.chat.type != "private":
+            return
+        touch(u)
+        row = user(u.id)
+        adm_ = is_admin(u.id)
+        if row["banned"] and not adm_:
+            if isinstance(ev, CallbackQuery):
+                await ev.answer("Вы заблокированы", show_alert=True)
+            return
+        if isinstance(ev, CallbackQuery):
+            d = ev.data or ""
+            if not row["captcha_ok"] and not adm_ and not d.startswith("c:"):
+                await ev.answer("Сначала пройдите капчу: /start", show_alert=True)
+                return
+            if d.startswith("m:"):
+                if not ev.message or ev.message.message_id != row["menu_id"]:
+                    await ev.answer("Это меню устарело. Используйте актуальное меню или /start", show_alert=True)
+                    return
+                pending.pop(u.id, None)
+        else:
+            if not row["captcha_ok"] and not adm_ and not (ev.text or "").startswith("/start"):
+                return
+        return await handler(ev, data)
+
+
+# ----------------------------------------------------------------- капча
+def cap_markup(opts):
+    btns = [InlineKeyboardButton(text=o, callback_data=f"c:{i}") for i, o in enumerate(opts)]
+    return InlineKeyboardMarkup(inline_keyboard=[btns[:4], btns[4:]])
+
+
+def cap_text(target, tries, err=""):
+    return (f"{err}Пройди капчу. Выбери эмодзи {target} из предложенных внизу. "
+            f"Время на прохождение: 1 минута, попыток {tries}. "
+            f"После неправильного прохождения отправляется заявка на разбан с вашим юзом по желанию.")
+
+
+def cap_new(uid, tries=5, token=None):
+    target = random.choice(CAPTCHA_EMOJI)
+    opts = random.sample([e for e in CAPTCHA_EMOJI if e != target], 7) + [target]
+    random.shuffle(opts)
+    st = captcha.get(uid, {})
+    st.update(target=target, opts=opts, tries=tries, token=token or st.get("token"))
+    captcha[uid] = st
+    return st
+
+
+async def captcha_flow(uid):
+    row = user(uid)
+    if row["captcha_failed"]:
+        return await cap_fail_screen(uid, None)
+    token = random.random()
+    st = cap_new(uid, 5, token)
+    st["dl"] = now() + 60
+    m = await bot.send_message(uid, cap_text(st["target"], st["tries"]), reply_markup=cap_markup(st["opts"]))
+    st["mid"] = m.message_id
+    spawn(cap_timeout(uid, token))
+
+
+async def cap_timeout(uid, token):
+    await asyncio.sleep(61)
+    st = captcha.get(uid)
+    if st and st["token"] == token:
+        await cap_fail(uid)
+
+
+async def cap_fail_screen(uid, mid):
+    row = user(uid)
+    if row["unban_req"] == 1:
+        text, kb = "Вы не прошли капчу. Заявка на разбан отправлена, ожидайте решения.", None
+    elif row["unban_req"] == 2:
+        text, kb = "Вы не прошли капчу. Заявка на разбан отклонена.", None
+    else:
+        text = "Вы не прошли капчу. Вы можете отправить заявку на разбан (с вашим юзом)."
+        kb = InlineKeyboardMarkup(inline_keyboard=[[B("Отправить заявку на разбан", "c:req", "plus")]])
+    try:
+        if mid:
+            await bot.edit_message_text(text, chat_id=uid, message_id=mid, reply_markup=kb)
+            return
+    except Exception:
+        pass
+    await bot.send_message(uid, text, reply_markup=kb)
+
+
+async def cap_fail(uid):
+    st = captcha.pop(uid, None)
+    ex("UPDATE users SET captcha_failed=1 WHERE id=?", (uid,))
+    await cap_fail_screen(uid, st.get("mid") if st else None)
+
+
+@dp.callback_query(F.data.startswith("c:"))
+async def on_captcha(cb: CallbackQuery):
+    uid = cb.from_user.id
+    k = cb.data.split(":")[1]
+    row = user(uid)
+    if k == "req":
+        if not row["captcha_failed"] or row["unban_req"]:
+            return await cb.answer("Заявка уже отправлена", show_alert=True)
+        ex("UPDATE users SET unban_req=1 WHERE id=?", (uid,))
+        uname = f"@{row['username']}" if row["username"] else "нет юза"
+        await notify_admins(f"{E('report')} <b>Заявка на разбан (капча)</b>\n{esc(row['first_name'])} · {esc(uname)} · "
+                            f"<code>{uid}</code>",
+                            [[B("Разбанить", f"a:cok:{uid}", "verified"), B("Отклонить", f"a:cno:{uid}", "delete")]])
+        await cap_fail_screen(uid, cb.message.message_id)
+        return await cb.answer("Заявка отправлена")
+    st = captcha.get(uid)
+    if not st or row["captcha_ok"]:
+        return await cb.answer("Капча устарела, нажмите /start", show_alert=True)
+    if now() > st["dl"]:
+        await cb.answer("Время вышло")
+        return await cap_fail(uid)
+    if st["opts"][int(k)] == st["target"]:
+        captcha.pop(uid, None)
+        ex("UPDATE users SET captcha_ok=1, captcha_failed=0 WHERE id=?", (uid,))
+        try:
+            await cb.message.delete()
+        except Exception:
+            pass
+        await cb.answer("Готово!")
+        return await open_menu(uid)
+    st["tries"] -= 1
+    if st["tries"] <= 0:
+        await cb.answer("Неверно")
+        return await cap_fail(uid)
+    cap_new(uid, st["tries"])
+    await cb.answer("Неверно")
+    try:
+        await cb.message.edit_text(cap_text(st["target"], st["tries"], "Неверно, попробуйте ещё раз.\n\n"),
+                                   reply_markup=cap_markup(st["opts"]))
+    except Exception:
+        pass
+
+
+# ----------------------------------------------------------------- главное меню
+def main_rows():
+    return [[B("Новая публикация", "m:new", "new")],
+            [B("Мои записи", "m:rec", "recs")],
+            [B("Поддержка", "m:sup", "support")],
+            [B("Моя статистика", "m:stat", "stats")],
+            [B("Настройки", "m:set", "settings")]]
+
+
+async def open_menu(uid):
+    old = user(uid)["menu_id"]
+    if old:
+        try:
+            await bot.edit_message_reply_markup(chat_id=uid, message_id=old, reply_markup=None)
+        except Exception:
+            pass
+    await bot.send_message(uid, E("start"))
+    m = await bot.send_message(uid, MAIN_TEXT, reply_markup=InlineKeyboardMarkup(inline_keyboard=main_rows()))
+    ex("UPDATE users SET menu_id=? WHERE id=?", (m.message_id, uid))
+
+
+@dp.message(CommandStart())
+async def cmd_start(m: Message):
+    uid = m.from_user.id
+    pending.pop(uid, None)
+    if not user(uid)["captcha_ok"]:
+        return await captcha_flow(uid)
+    await open_menu(uid)
+
+
+@dp.message(Command("cancel"))
+async def cmd_cancel(m: Message):
+    pending.pop(m.from_user.id, None)
+    await m.answer("Отменено")
+
+
+# ----------------------------------------------------------------- экраны
+async def scr_main(uid):
+    await show(uid, MAIN_TEXT, main_rows())
+
+
+async def scr_new(uid):
+    await show(uid, f"{E('new')} <b>Новая публикация</b>\n\nЧто хотите опубликовать?",
+               [[B("Стих", "m:k:poem", "poem")], [B("Заметка", "m:k:note", "note")],
+                [B("Идея", "m:k:idea", "idea")], [B("Книга", "m:bk:n", "book")], back("m:main")])
+
+
+async def ask_draft(uid, kind, replace=None, err=""):
+    pending[uid] = {"act": "draft", "kind": kind, "replace": replace}
+    lim = f"до {WORD_LIMIT} слов" if kind in ("poem", "note") else "до 2500 символов"
+    await show(uid, f"{E(kind)} <b>{KINDS[kind]}</b>\n\n{err}Отправьте текст ({lim}).", [back("m:new")])
+
+
+async def scr_books(uid):
+    src = nav.get(uid, "n")
+    rows = [[B(b["title"][:32], f"m:b:{b['id']}", "book")] for b in q("SELECT * FROM books WHERE author=? ORDER BY id DESC", (uid,))]
+    txt = "Ваши книги. Выберите книгу или создайте новую." if rows else "У вас пока нет книг. Создайте первую."
+    rows.append([B("Создать книгу", "m:bnew", "plus")])
+    rows.append(back("m:new" if src == "n" else "m:rec"))
+    await show(uid, f"{E('book')} <b>Книги</b>\n\n{txt}", rows)
+
+
+def own_book(uid, bid):
+    return q1("SELECT * FROM books WHERE id=? AND author=?", (bid, uid))
+
+
+def own_part(uid, pid):
+    return q1("SELECT p.*, b.title bt, b.url bu FROM parts p JOIN books b ON b.id=p.book_id "
+              "WHERE p.id=? AND b.author=?", (pid, uid))
+
+
+async def scr_book(uid, bid):
+    b = own_book(uid, bid)
+    if not b:
+        return await scr_books(uid)
+    parts = q("SELECT * FROM parts WHERE book_id=? ORDER BY ord", (bid,))
+    rows = [[B(f"{p['ord']}. {p['label']}", f"m:pt:{p['id']}", "note")] for p in parts]
+    rows.append([B("Добавить часть", f"m:pa:{bid}", "plus")])
+    rows.append([B("Изменить книгу", f"m:bed:{bid}", "edit")])
+    rows.append(back(f"m:bk:{nav.get(uid, 'n')}"))
+    await show(uid, f"{E('book')} <b>{esc(b['title'])}</b>\n\nTelegraph: {esc(b['url'])}\nЧастей: {len(parts)}\n\n"
+                    f"Выберите часть, чтобы изменить или опубликовать её.", rows)
+
+
+async def scr_part(uid, pid):
+    p = own_part(uid, pid)
+    if not p:
+        return await scr_books(uid)
+    t = p["text"]
+    snippet = esc(t[:700]) + ("…" if len(t) > 700 else "")
+    await show(uid, f"{E('book')} <b>{esc(p['bt'])}</b> — {esc(p['label'])}\n\n{snippet}",
+               [[B("Опубликовать", f"m:ptp:{pid}", "plus")],
+                [B("Изменить текст", f"m:pte:{pid}", "edit"), B("Название", f"m:ptr:{pid}", "edit")],
+                [B("Удалить часть", f"m:ptd:{pid}", "delete")],
+                back(f"m:b:{p['book_id']}")])
+
+
+def make_label(bid, typ):
+    if typ == "intro":
+        return "Вводная"
+    if typ == "epilogue":
+        return "Эпилог"
+    word = "Глава" if typ == "chapter" else "Часть"
+    n = q1("SELECT COUNT(*) c FROM parts WHERE book_id=? AND label LIKE ?", (bid, word + "%"))["c"]
+    return f"{word} {n + 1}"
+
+
+async def scr_records(uid):
+    await show(uid, f"{E('recs')} <b>Мои записи</b>\n\nЗдесь ваши публикации и книги.",
+               [[B("Мои публикации", "m:rp:0", "note")], [B("Мои книги", "m:bk:r", "book")],
+                [B("Поиск по слову", "m:rs", "recs")], back("m:main")])
+
+
+def post_btn(p):
+    t = f"{p['title']} — {p['label']}" if p["kind"] == "book" else p["text"].replace("\n", " ")
+    d = datetime.fromtimestamp(p["created"], TZ).strftime("%d.%m")
+    return B(f"{d} {t[:28]}", f"m:po:{p['id']}", "admindel" if p["deleted"] == 2 else p["kind"])
+
+
+async def scr_posts(uid, page):
+    rows = [dict(r) for r in q("SELECT * FROM posts WHERE author=? AND hidden=0 ORDER BY id DESC", (uid,))]
+    txt = "Ваши публикации:" if rows else "У вас пока нет публикаций."
+    await show(uid, f"{E('recs')} <b>Мои публикации</b>\n\n{txt}",
+               paged([post_btn(r) for r in rows], page, "m:rp") + [back("m:rec")])
+
+
+async def scr_search(uid, page):
+    word = search.get(uid, "")
+    btns = []
+    for b in q("SELECT * FROM books WHERE author=?", (uid,)):
+        texts = " ".join(r["text"] + " " + r["label"] for r in q("SELECT text,label FROM parts WHERE book_id=?", (b["id"],)))
+        if word in (b["title"] + " " + texts).lower():
+            btns.append(B(b["title"][:30], f"m:b:{b['id']}", "book"))
+    for r in q("SELECT * FROM posts WHERE author=? AND hidden=0 ORDER BY id DESC", (uid,)):
+        p = dict(r)
+        if word in ((p.get("title") or "") + " " + (p.get("label") or "") + " " + p["text"]).lower():
+            btns.append(post_btn(p))
+    nav[uid] = "r"
+    await show(uid, f"{E('recs')} <b>Поиск</b>: «{esc(word)}»\nНайдено: {len(btns)}",
+               paged(btns, page, "m:rq") + [[B("Искать другое слово", "m:rs", "edit")], back("m:rec")])
+
+
+async def scr_post(uid, pid):
+    r = q1("SELECT * FROM posts WHERE id=? AND author=? AND hidden=0", (pid, uid))
+    if not r:
+        return await scr_posts(uid, 0)
+    p = dict(r)
+    pre = f"{E('admindel')} <b>Удалено админом</b>\n\n" if p["deleted"] == 2 else ""
+    if p["deleted"] == 2:
+        rows = [[B("Изменить и опубликовать заново", f"m:pe:{pid}", "edit")],
+                [B("Убрать из записей", f"m:pr:{pid}", "delete")]]
+    elif p["kind"] == "book":
+        rows = [[B("Удалить", f"m:pd:{pid}", "delete")]]
+    else:
+        rows = [[B("Изменить", f"m:pe:{pid}", "edit")], [B("Удалить", f"m:pd:{pid}", "delete")]]
+    rows.append(back("m:rp:0"))
+    await show(uid, pre + render(p), rows)
+
+
+async def scr_stat(uid):
+    u = user(uid)
+    posts_n = q1("SELECT COUNT(*) c FROM posts WHERE author=? AND deleted=0", (uid,))["c"]
+    likes_n = q1("SELECT COUNT(*) c FROM likes l JOIN posts p ON p.id=l.post_id WHERE p.author=? AND p.deleted=0", (uid,))["c"]
+    fol_n = q1("SELECT COUNT(*) c FROM follows WHERE follower=?", (uid,))["c"]
+    books_n = q1("SELECT COUNT(*) c FROM books WHERE author=?", (uid,))["c"]
+    st = u["status"] if u["status"] in ST else "none"
+    await show(uid, f"{E('stats')} <b>Моя статистика</b>\n\nПубликаций: {posts_n}\nЛайков получено: {likes_n}\n"
+                    f"Подписчиков: {subs_count(uid):,} {E('subs')}\nВы подписаны на: {fol_n}\nКниг: {books_n}\n"
+                    f"Статус: {E(st)} {ST[st]}\nВ Quill с: {fdate(u['joined'])}", [back("m:main")])
+
+
+async def scr_settings(uid, err=""):
+    u = user(uid)
+    st = u["status"] if u["status"] in ST else "none"
+    await show(uid, f"{E('settings')} <b>Настройки</b>\n\n{err}Псевдоним: <b>{esc(u['alias'])}</b>\n"
+                    f"Статус: {E(st)} {ST[st]}\n\nПсевдоним можно менять раз в 1 час.",
+               [[B("Сменить псевдоним", "m:alias", "edit")], back("m:main")])
+
+
+# ----------------------------------------------------------------- меню (callback)
+@dp.callback_query(F.data.startswith("m:"))
+async def on_menu(cb: CallbackQuery):
+    uid = cb.from_user.id
+    state = {"a": False}
+
+    async def alert(t):
+        state["a"] = True
+        await cb.answer(t, show_alert=True)
+
+    try:
+        await route(uid, cb.data.split(":")[1:], alert)
+    finally:
+        if not state["a"]:
+            try:
+                await cb.answer()
+            except Exception:
+                pass
+
+
+async def route(uid, a, alert):
+    k = a[0]
+    arg = a[1] if len(a) > 1 else ""
+    i = int(arg) if arg.isdigit() else 0
+    if k == "noop":
+        return
+    if k == "main":
+        return await scr_main(uid)
+    if k == "new":
+        return await scr_new(uid)
+    if k == "k":
+        return await ask_draft(uid, arg)
+    if k == "pub":
+        d = drafts.get(uid)
+        if not d:
+            return await alert("Черновик не найден. Начните заново.")
+        err = can_publish(uid)
+        if err:
+            return await alert(err)
+        publish(uid, d["kind"], d["text"])
+        if d.get("replace"):
+            old = post(d["replace"])
+            if old and old["author"] == uid:
+                if old["deleted"] == 2:
+                    ex("UPDATE posts SET hidden=1 WHERE id=?", (old["id"],))
+                else:
+                    await remove_post(old["id"], False, "Публикация обновлена")
+        drafts.pop(uid, None)
+        return await show(uid, f"{E('verified')} <b>Опубликовано!</b>\nПост отправляется всем пользователям.", [back("m:new")])
+    # --- книги
+    if k == "bk":
+        nav[uid] = arg or "n"
+        return await scr_books(uid)
+    if k == "bnew":
+        pending[uid] = {"act": "book_title"}
+        return await show(uid, f"{E('book')} <b>Новая книга</b>\n\nОтправьте название книги.", [back(f"m:bk:{nav.get(uid, 'n')}")])
+    if k == "b":
+        return await scr_book(uid, i)
+    if k == "bed":
+        if not own_book(uid, i):
+            return
+        return await show(uid, "Что изменить?", [[B("Название", f"m:bt:{i}", "edit")],
+                                                 [B("Ссылка Telegraph", f"m:bl:{i}", "edit")],
+                                                 [B("Удалить книгу", f"m:bdel:{i}", "delete")], back(f"m:b:{i}")])
+    if k == "bt":
+        pending[uid] = {"act": "book_rename", "id": i}
+        return await show(uid, "Отправьте новое название книги.", [back(f"m:bed:{i}")])
+    if k == "bl":
+        pending[uid] = {"act": "book_relink", "id": i}
+        return await show(uid, "Отправьте новую ссылку на Telegraph (https://telegra.ph/...).", [back(f"m:bed:{i}")])
+    if k == "bdel":
+        return await show(uid, "Удалить книгу и все её части? Уже опубликованные посты останутся.",
+                          [[B("Да, удалить", f"m:bdely:{i}", "delete")], back(f"m:bed:{i}")])
+    if k == "bdely":
+        if own_book(uid, i):
+            ex("DELETE FROM parts WHERE book_id=?", (i,))
+            ex("DELETE FROM books WHERE id=?", (i,))
+        return await scr_books(uid)
+    if k == "pa":
+        if not own_book(uid, i):
+            return
+        return await show(uid, "Какую часть добавить?",
+                          [[B("Вводная", f"m:pl:{i}:intro", "note")], [B("Глава", f"m:pl:{i}:chapter", "note")],
+                           [B("Часть", f"m:pl:{i}:part", "note")], [B("Эпилог", f"m:pl:{i}:epilogue", "note")],
+                           [B("Своё название", f"m:pl:{i}:custom", "edit")], back(f"m:b:{i}")])
+    if k == "pl":
+        if not own_book(uid, i):
+            return
+        if a[2] == "custom":
+            pending[uid] = {"act": "part_label", "book": i}
+            return await show(uid, "Отправьте название части.", [back(f"m:pa:{i}")])
+        return await ask_part_text(uid, i, make_label(i, a[2]))
+    if k == "pt":
+        return await scr_part(uid, i)
+    if k == "pte":
+        p = own_part(uid, i)
+        if p:
+            pending[uid] = {"act": "part_edit", "id": i}
+            await show(uid, f"Отправьте новый текст для «{esc(p['label'])}» (до 3000 символов).", [back(f"m:pt:{i}")])
+        return
+    if k == "ptr":
+        if own_part(uid, i):
+            pending[uid] = {"act": "part_rename", "id": i}
+            await show(uid, "Отправьте новое название части.", [back(f"m:pt:{i}")])
+        return
+    if k == "ptd":
+        return await show(uid, "Удалить эту часть?", [[B("Да, удалить", f"m:ptdy:{i}", "delete")], back(f"m:pt:{i}")])
+    if k == "ptdy":
+        p = own_part(uid, i)
+        if p:
+            ex("DELETE FROM parts WHERE id=?", (i,))
+            return await scr_book(uid, p["book_id"])
+        return
+    if k == "ptp":
+        p = own_part(uid, i)
+        if p:
+            await show(uid, f"Опубликовать «{esc(p['bt'])} — {esc(p['label'])}» для всех пользователей?",
+                       [[B("Да, отправить", f"m:ptpy:{i}", "plus")], back(f"m:pt:{i}")])
+        return
+    if k == "ptpy":
+        p = own_part(uid, i)
+        if not p:
+            return
+        err = can_publish(uid)
+        if err:
+            return await alert(err)
+        publish(uid, "book", p["text"], p["bt"], p["label"], p["bu"], p["book_id"], i)
+        return await show(uid, f"{E('verified')} <b>Опубликовано!</b>\nЧасть отправляется всем пользователям.", [back(f"m:pt:{i}")])
+    # --- записи
+    if k == "rec":
+        return await scr_records(uid)
+    if k == "rp":
+        return await scr_posts(uid, i)
+    if k == "rs":
+        pending[uid] = {"act": "search"}
+        return await show(uid, f"{E('recs')} <b>Поиск</b>\n\nОтправьте слово — найду в ваших публикациях и книгах.", [back("m:rec")])
+    if k == "rq":
+        return await scr_search(uid, i)
+    if k == "po":
+        return await scr_post(uid, i)
+    if k == "pe":
+        p = q1("SELECT * FROM posts WHERE id=? AND author=?", (i, uid))
+        if p and p["kind"] != "book":
+            await ask_draft(uid, p["kind"], replace=i)
+        return
+    if k == "pd":
+        return await show(uid, "Удалить публикацию у всех пользователей?",
+                          [[B("Да, удалить", f"m:pdy:{i}", "delete")], back(f"m:po:{i}")])
+    if k == "pdy":
+        p = post(i)
+        if p and p["author"] == uid:
+            await remove_post(i, False)
+        return await scr_posts(uid, 0)
+    if k == "pr":
+        ex("UPDATE posts SET hidden=1 WHERE id=? AND author=?", (i, uid))
+        return await scr_posts(uid, 0)
+    # --- прочее
+    if k == "sup":
+        u = user(uid)
+        if u["mute_until"] > now():
+            return await alert("Вы заглушены до " + fdate(u["mute_until"]))
+        pending[uid] = {"act": "support"}
+        return await show(uid, f"{E('support')} <b>Поддержка</b>\n\nОпишите вопрос одним сообщением — мы ответим в этом чате.", [back("m:main")])
+    if k == "stat":
+        return await scr_stat(uid)
+    if k == "set":
+        return await scr_settings(uid)
+    if k == "alias":
+        left = ALIAS_COOLDOWN - (now() - user(uid)["alias_ts"])
+        if left > 0:
+            return await alert(f"Сменить псевдоним можно через {left // 60 + 1} мин.")
+        pending[uid] = {"act": "alias"}
+        return await show(uid, "Отправьте новый псевдоним (2–32 символа).", [back("m:set")])
+
+
+async def ask_part_text(uid, bid, label):
+    pending[uid] = {"act": "part_text", "book": bid, "label": label}
+    await show(uid, f"{E('book')} <b>{esc(label)}</b>\n\nОтправьте текст части (до 3000 символов).", [back(f"m:pa:{bid}")])
+
+
+# ----------------------------------------------------------------- ввод текста
+TG_LINK = re.compile(r"^https?://(www\.)?(telegra\.ph|telegraph\.ph|graph\.org)/\S+$", re.I)
+
+
+@dp.message(F.text, ~F.text.startswith("/"))
+async def on_text(m: Message):
+    uid = m.from_user.id
+    p = pending.get(uid)
+    if not p:
+        return
+    t = m.text.strip()
+    try:
+        await m.delete()
+    except Exception:
+        pass
+    act = p["act"]
+
+    if act == "draft":
+        kind = p["kind"]
+        if kind in ("poem", "note"):
+            n = len(t.split())
+            if n > WORD_LIMIT:
+                return await ask_draft(uid, kind, p.get("replace"), f"⚠️ Слишком длинно: {n} слов (максимум {WORD_LIMIT}).\n\n")
+        elif len(t) > 2500:
+            return await ask_draft(uid, kind, p.get("replace"), "⚠️ Слишком длинно (максимум 2500 символов).\n\n")
+        drafts[uid] = {"kind": kind, "text": t, "replace": p.get("replace")}
+        pending.pop(uid, None)
+        prev = render({"author": uid, "kind": kind, "text": t, "created": now()})
+        rep = p.get("replace")
+        return await show(uid, prev + "\n\n— — —\nПодтвердите отправку: пост получат все пользователи.",
+                          [[B("Опубликовать", "m:pub", "plus")],
+                           [B("Изменить", f"m:pe:{rep}" if rep else f"m:k:{kind}", "edit")], back("m:new")])
+
+    if act == "alias":
+        if not 2 <= len(t) <= 32 or re.search(r"@|https?:|t\.me|\n", t, re.I):
+            return await show(uid, "⚠️ Псевдоним: 2–32 символа, без ссылок и @. Отправьте другой.", [back("m:set")])
+        if q1("SELECT 1 FROM users WHERE lower(alias)=? AND id<>?", (t.lower(), uid)):
+            return await show(uid, "⚠️ Этот псевдоним уже занят. Отправьте другой.", [back("m:set")])
+        ex("UPDATE users SET alias=?, alias_ts=? WHERE id=?", (t, now(), uid))
+        pending.pop(uid, None)
+        return await scr_settings(uid, f"{E('verified')} Псевдоним изменён.\n\n")
+
+    if act == "book_title":
+        if len(t) > 60:
+            return await show(uid, "⚠️ Название до 60 символов. Отправьте другое.", [back(f"m:bk:{nav.get(uid, 'n')}")])
+        pending[uid] = {"act": "book_link", "title": t}
+        return await show(uid, f"<b>{esc(t)}</b>\n\nТеперь отправьте ссылку на Telegraph (https://telegra.ph/...).",
+                          [back(f"m:bk:{nav.get(uid, 'n')}")])
+
+    if act == "book_link":
+        if not TG_LINK.match(t):
+            return await show(uid, "⚠️ Нужна ссылка вида https://telegra.ph/... Отправьте ещё раз.", [back(f"m:bk:{nav.get(uid, 'n')}")])
+        c = ex("INSERT INTO books(author,title,url,created) VALUES(?,?,?,?)", (uid, p["title"], t, now()))
+        pending.pop(uid, None)
+        return await scr_book(uid, c.lastrowid)
+
+    if act == "book_rename" and own_book(uid, p["id"]):
+        ex("UPDATE books SET title=? WHERE id=?", (t[:60], p["id"]))
+        pending.pop(uid, None)
+        return await scr_book(uid, p["id"])
+
+    if act == "book_relink" and own_book(uid, p["id"]):
+        if not TG_LINK.match(t):
+            return await show(uid, "⚠️ Нужна ссылка вида https://telegra.ph/... Отправьте ещё раз.", [back(f"m:bed:{p['id']}")])
+        ex("UPDATE books SET url=? WHERE id=?", (t, p["id"]))
+        pending.pop(uid, None)
+        return await scr_book(uid, p["id"])
+
+    if act == "part_label":
+        return await ask_part_text(uid, p["book"], t[:40])
+
+    if act == "part_text" and own_book(uid, p["book"]):
+        if len(t) > 3000:
+            return await show(uid, "⚠️ Максимум 3000 символов. Отправьте короче.", [back(f"m:pa:{p['book']}")])
+        n = q1("SELECT COALESCE(MAX(ord),0)+1 n FROM parts WHERE book_id=?", (p["book"],))["n"]
+        c = ex("INSERT INTO parts(book_id,ord,label,text,created) VALUES(?,?,?,?,?)", (p["book"], n, p["label"], t, now()))
+        pending.pop(uid, None)
+        return await scr_part(uid, c.lastrowid)
+
+    if act == "part_edit" and own_part(uid, p["id"]):
+        if len(t) > 3000:
+            return await show(uid, "⚠️ Максимум 3000 символов. Отправьте короче.", [back(f"m:pt:{p['id']}")])
+        ex("UPDATE parts SET text=? WHERE id=?", (t, p["id"]))
+        pending.pop(uid, None)
+        return await scr_part(uid, p["id"])
+
+    if act == "part_rename" and own_part(uid, p["id"]):
+        ex("UPDATE parts SET label=? WHERE id=?", (t[:40], p["id"]))
+        pending.pop(uid, None)
+        return await scr_part(uid, p["id"])
+
+    if act == "search":
+        search[uid] = t.lower()[:60]
+        pending.pop(uid, None)
+        return await scr_search(uid, 0)
+
+    if act == "support":
+        u = user(uid)
+        if now() - u["last_support"] < 60:
+            return await show(uid, "⚠️ Писать в поддержку можно раз в минуту.", [back("m:main")])
+        ex("UPDATE users SET last_support=? WHERE id=?", (now(), uid))
+        pending.pop(uid, None)
+        uname = f"@{u['username']}" if u["username"] else "без юза"
+        await notify_admins(f"{E('support')} <b>Поддержка</b> от {esc(u['alias'])} ({esc(uname)}, <code>{uid}</code>)\n\n{esc(t[:1500])}",
+                            [[B("Ответить", f"a:sr:{uid}", "support")]])
+        return await show(uid, f"{E('verified')} Сообщение отправлено. Ответ придёт в этот чат.", [back("m:main")])
+
+    if act == "admin_reply" and is_admin(uid):
+        pending.pop(uid, None)
+        ok = await safe_send(p["to"], f"{E('support')} <b>Ответ поддержки</b>\n\n{esc(t)}")
+        return await m.answer("Отправлено" if ok else "Не удалось отправить")
+
+
+# ----------------------------------------------------------------- кнопки под постом
+LOCK_MSG = "Ваш лайк учтён. Возможность убрать его на этом посту запрещена."
+
+
+@dp.callback_query(F.data.startswith("p:"))
+async def on_post(cb: CallbackQuery):
+    uid = cb.from_user.id
+    _, k, s = cb.data.split(":")
+    pid = int(s)
+    p = post(pid)
+    if not p or p["deleted"]:
+        return await cb.answer("Публикация удалена", show_alert=True)
+
+    async def refresh():
+        try:
+            await cb.message.edit_reply_markup(reply_markup=post_kb(p, uid))
+        except Exception:
+            pass
+
+    if k == "l":
+        liked = q1("SELECT 1 FROM likes WHERE post_id=? AND user_id=?", (pid, uid))
+        ex("INSERT OR IGNORE INTO like_log(post_id,user_id) VALUES(?,?)", (pid, uid))
+        lg = q1("SELECT * FROM like_log WHERE post_id=? AND user_id=?", (pid, uid))
+        if liked:
+            if lg["locked"]:
+                return await cb.answer(LOCK_MSG, show_alert=True)
+            rem = lg["removals"] + 1
+            if rem >= 10:
+                ex("UPDATE like_log SET removals=?, locked=1 WHERE post_id=? AND user_id=?", (rem, pid, uid))
+                return await cb.answer(LOCK_MSG, show_alert=True)
+            ex("DELETE FROM likes WHERE post_id=? AND user_id=?", (pid, uid))
+            ex("UPDATE like_log SET removals=? WHERE post_id=? AND user_id=?", (rem, pid, uid))
+        else:
+            ex("INSERT OR IGNORE INTO likes(post_id,user_id) VALUES(?,?)", (pid, uid))
+        await cb.answer()
+        return await refresh()
+
+    if k == "f":
+        if p["author"] == uid:
+            return await cb.answer("Это ваш пост", show_alert=True)
+        if q1("SELECT 1 FROM follows WHERE follower=? AND author=?", (uid, p["author"])):
+            ex("DELETE FROM follows WHERE follower=? AND author=?", (uid, p["author"]))
+            await cb.answer("Вы отписались")
+        else:
+            ex("INSERT OR IGNORE INTO follows(follower,author,created) VALUES(?,?,?)", (uid, p["author"], now()))
+            await cb.answer("Вы подписались. Мы уведомим о новых постах автора.", show_alert=True)
+        return await refresh()
+
+    if k == "r":
+        if p["author"] == uid:
+            return await cb.answer("Нельзя пожаловаться на свой пост", show_alert=True)
+        if q1("SELECT 1 FROM reports WHERE post_id=? AND reporter=? AND status='open'", (pid, uid)):
+            return await cb.answer("Вы уже отправили жалобу", show_alert=True)
+        ex("INSERT INTO reports(post_id,reporter,created) VALUES(?,?,?)", (pid, uid, now()))
+        first = q1("SELECT COUNT(*) c FROM reports WHERE post_id=? AND status='open'", (pid,))["c"] == 1
+        await cb.answer("Жалоба отправлена администраторам", show_alert=True)
+        if first:
+            text, rows = report_panel(pid)
+            await notify_admins(text, rows)
+        return
+
+    if k == "d":
+        if p["author"] != uid and not is_admin(uid):
+            return await cb.answer("Доступно только автору и админам", show_alert=True)
+        await cb.answer()
+        return await cb.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [B("Да, удалить", f"p:dy:{pid}", "delete"), B("Отмена", f"p:dn:{pid}", "left")]]))
+    if k == "dn":
+        await cb.answer()
+        return await refresh()
+    if k == "dy":
+        if p["author"] != uid and not is_admin(uid):
+            return await cb.answer("Доступно только автору и админам", show_alert=True)
+        await cb.answer("Удалено")
+        await remove_post(pid, by_admin=(p["author"] != uid))
+
+
+@dp.my_chat_member()
+async def on_block(e: ChatMemberUpdated):
+    if e.chat.type == "private":
+        blocked = 1 if e.new_chat_member.status in ("kicked", "left") else 0
+        ex("UPDATE users SET blocked=? WHERE id=?", (blocked, e.chat.id))
+
+
+# ================================================================= АДМИНКА
+adm.message.filter(IsAdmin())
+adm.callback_query.filter(IsAdmin())
+
+ADM_HELP = (
+    "<b>Команды админов</b>\n\n"
+    "/report_list — открытые жалобы\n"
+    "/warn USER_ID причина — варн (3 варна = бан)\n"
+    "/unwarn USER_ID — снять варн\n"
+    "/ban USER_ID причина — бан\n"
+    "/unban USER_ID — разбан\n"
+    "/mute USER_ID время — заглушить (30m, 2h, 1d)\n"
+    "/unmute USER_ID — снять мут\n"
+    "/user_info @юз или ID — информация о пользователе\n"
+    "/posts @юз или ID — .txt со всеми публикациями\n"
+    "/delpost ID — удалить пост\n"
+    "/m USER_ID текст — сообщение одному\n"
+    "/m текст — сообщение всем (после — кнопка отмены)\n"
+    "/stat — статистика бота\n"
+    "/set_naproverke_@юз — статус «На проверке»\n"
+    "/set_verified_@юз — «Верифицирован платформой»\n"
+    "/set_premium_@юз — «Премиум писатель»\n"
+    "/set_neproveren_@юз — «Не проверен»\n"
+    "/addadmin ID · /deladmin ID — админы\n"
+    "/getBd — скачать базу\n"
+    "/importBd — загрузить базу (затем отправьте файл .db)\n"
+    "/cancel — отмена действия\n"
+    "/adm, /admin, /help, /a — это меню")
+
+
+@adm.message(Command("adm", "admin", "help", "a", ignore_case=True))
+async def c_help(m: Message):
+    await m.answer(ADM_HELP)
+
+
+def parse_dur(s):
+    r = re.fullmatch(r"(\d+)\s*([mhdмчд]?)", (s or "").lower())
+    if not r:
+        return None
+    n, u = int(r.group(1)), r.group(2)
+    return n * {"": 60, "m": 60, "м": 60, "h": 3600, "ч": 3600, "d": 86400, "д": 86400}[u]
+
+
+async def do_warn(uid, reason):
+    if is_admin(uid):
+        return "Нельзя применять к админу"
+    w = user(uid)["warns"] + 1
+    ex("UPDATE users SET warns=? WHERE id=?", (w, uid))
+    await safe_send(uid, f"{E('report')} Вы получили предупреждение ({w}/3). Причина: {esc(reason)}")
+    if w >= 3:
+        await do_ban(uid, "3 предупреждения")
+        return f"Варн {w}/3 → автобан"
+    return f"Варн {w}/3"
+
+
+async def do_ban(uid, reason):
+    if is_admin(uid):
+        return "Нельзя применять к админу"
+    ex("UPDATE users SET banned=1, ban_reason=? WHERE id=?", (reason, uid))
+    await safe_send(uid, f"{E('delete')} Вы заблокированы. Причина: {esc(reason)}")
+    return "Забанен"
+
+
+async def do_mute(uid, sec):
+    if is_admin(uid):
+        return "Нельзя применять к админу"
+    ex("UPDATE users SET mute_until=? WHERE id=?", (now() + sec, uid))
+    await safe_send(uid, f"{E('report')} Вы заглушены до {fdate(now() + sec)}: публикации и поддержка недоступны.")
+    return "Заглушен"
+
+
+def info_text(u):
+    uid = u["id"]
+    posts_n = q1("SELECT COUNT(*) c FROM posts WHERE author=? AND deleted=0", (uid,))["c"]
+    adel = q1("SELECT COUNT(*) c FROM posts WHERE author=? AND deleted=2", (uid,))["c"]
+    rep = q1("SELECT COUNT(*) c FROM reports r JOIN posts p ON p.id=r.post_id WHERE p.author=?", (uid,))["c"]
+    books = q1("SELECT COUNT(*) c FROM books WHERE author=?", (uid,))["c"]
+    st = u["status"] if u["status"] in ST else "none"
+    mute = fdate(u["mute_until"]) if u["mute_until"] > now() else "нет"
+    return (f"<b>Пользователь</b> <code>{uid}</code>\nЮз: {('@' + u['username']) if u['username'] else '—'}\n"
+            f"Имя: {esc(u['first_name'])}\nПсевдоним: {esc(u['alias'])}\nСтатус: {E(st)} {ST[st]}\n"
+            f"Регистрация: {fdate(u['joined'])}\nБан: {('да — ' + esc(u['ban_reason'])) if u['banned'] else 'нет'}\n"
+            f"Мут: {mute}\nВарны: {u['warns']}/3\nПубликаций: {posts_n} (удалено админом: {adel})\n"
+            f"Книг: {books}\nПодписчиков: {subs_count(uid):,}\nЖалоб на него: {rep}\n"
+            f"Заблокировал бота: {'да' if u['blocked'] else 'нет'}\nКапча: {'пройдена' if u['captcha_ok'] else 'нет'}")
+
+
+def export_txt(uid):
+    u = user(uid)
+    out = [f"Публикации: {u['alias']} (id {uid}, @{u['username']})", ""]
+    for r in q("SELECT * FROM posts WHERE author=? ORDER BY id", (uid,)):
+        p = dict(r)
+        flag = " [УДАЛЕНО АДМИНОМ]" if p["deleted"] == 2 else (" [УДАЛЕНО]" if p["deleted"] else "")
+        out.append(f"#{p['id']} {KINDS[p['kind']]} · {fdate(p['created'])}{flag}")
+        if p["kind"] == "book":
+            out.append(f"{p['title']} — {p['label']}")
+        out += [p["text"], "-" * 30]
+    return "\n".join(out).encode("utf-8")
+
+
+def report_panel(pid):
+    p = post(pid)
+    a = user(p["author"])
+    n = q1("SELECT COUNT(*) c FROM reports WHERE post_id=? AND status='open'", (pid,))["c"]
+    uname = f"@{a['username']}" if a["username"] else "—"
+    txt = (f"{E('report')} <b>Жалоба на пост #{pid}</b> ({KINDS[p['kind']]})\n"
+           f"Автор: {esc(a['alias'])} · {esc(uname)} · <code>{a['id']}</code>\nЖалоб: {n}\n\n{esc(p['text'][:400])}")
+    uid = a["id"]
+    rows = [[B("Варн", f"a:w:{uid}", "report"), B("Бан", f"a:b:{uid}", "delete"), B("Мут 1ч", f"a:m:{uid}", "report")],
+            [B("Удалить пост", f"a:dp:{pid}", "delete"), B(".txt публикаций", f"a:t:{uid}", "note")],
+            [B("Инфо", f"a:i:{uid}", "stats"), B("Закрыть жалобу", f"a:x:{pid}", "verified")]]
+    return txt, rows
+
+
+@adm.message(Command("report_list"))
+async def c_reports(m: Message):
+    rows = q("SELECT post_id, COUNT(*) n FROM reports WHERE status='open' GROUP BY post_id ORDER BY n DESC LIMIT 15")
+    if not rows:
+        return await m.answer(f"{E('verified')} Открытых жалоб нет")
+    lines, btns = [f"{E('report')} <b>Открытые жалобы</b>\n"], []
+    for r in rows:
+        p = post(r["post_id"])
+        a = user(p["author"])
+        lines.append(f"{E('report')} Пост #{p['id']} · {KINDS[p['kind']]} · {esc(a['alias'])} · жалоб: {r['n']}")
+        btns.append([B(f"Пост #{p['id']} · {r['n']} жал.", f"a:rep:{p['id']}", "report")])
+    await m.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=btns))
+
+
+@adm.message(Command("warn"))
+async def c_warn(m: Message, command: CommandObject):
+    a = (command.args or "").split(None, 1)
+    u = resolve(a[0]) if a else None
+    if not u:
+        return await m.answer("Формат: /warn USER_ID причина")
+    await m.answer(await do_warn(u["id"], a[1] if len(a) > 1 else "нарушение правил"))
+
+
+@adm.message(Command("unwarn"))
+async def c_unwarn(m: Message, command: CommandObject):
+    u = resolve(command.args)
+    if not u:
+        return await m.answer("Формат: /unwarn USER_ID")
+    ex("UPDATE users SET warns=MAX(0,warns-1) WHERE id=?", (u["id"],))
+    await m.answer(f"Варнов: {max(0, u['warns'] - 1)}")
+
+
+@adm.message(Command("ban"))
+async def c_ban(m: Message, command: CommandObject):
+    a = (command.args or "").split(None, 1)
+    u = resolve(a[0]) if a else None
+    if not u:
+        return await m.answer("Формат: /ban USER_ID причина")
+    await m.answer(await do_ban(u["id"], a[1] if len(a) > 1 else "нарушение правил"))
+
+
+@adm.message(Command("unban"))
+async def c_unban(m: Message, command: CommandObject):
+    u = resolve(command.args)
+    if not u:
+        return await m.answer("Формат: /unban USER_ID")
+    ex("UPDATE users SET banned=0, ban_reason=NULL, warns=0 WHERE id=?", (u["id"],))
+    await safe_send(u["id"], f"{E('verified')} Вы разблокированы.")
+    await m.answer("Разбанен")
+
+
+@adm.message(Command("mute"))
+async def c_mute(m: Message, command: CommandObject):
+    a = (command.args or "").split()
+    u = resolve(a[0]) if a else None
+    sec = parse_dur(a[1]) if len(a) > 1 else None
+    if not u or not sec:
+        return await m.answer("Формат: /mute USER_ID время (30m, 2h, 1d)")
+    await m.answer(await do_mute(u["id"], sec))
+
+
+@adm.message(Command("unmute"))
+async def c_unmute(m: Message, command: CommandObject):
+    u = resolve(command.args)
+    if not u:
+        return await m.answer("Формат: /unmute USER_ID")
+    ex("UPDATE users SET mute_until=0 WHERE id=?", (u["id"],))
+    await m.answer("Мут снят")
+
+
+@adm.message(Command("user_info"))
+async def c_info(m: Message, command: CommandObject):
+    u = resolve(command.args)
+    await m.answer(info_text(u) if u else "Не найден. Формат: /user_info @юз или ID")
+
+
+@adm.message(Command("posts"))
+async def c_posts(m: Message, command: CommandObject):
+    u = resolve(command.args)
+    if not u:
+        return await m.answer("Формат: /posts @юз или ID")
+    await m.answer_document(BufferedInputFile(export_txt(u["id"]), filename=f"posts_{u['id']}.txt"))
+
+
+@adm.message(Command("delpost"))
+async def c_delpost(m: Message, command: CommandObject):
+    a = (command.args or "").strip()
+    if not a.isdigit() or not post(int(a)):
+        return await m.answer("Формат: /delpost ID_поста")
+    await remove_post(int(a), True)
+    await m.answer("Пост удалён")
+
+
+@adm.message(Command("addadmin"))
+async def c_addadmin(m: Message, command: CommandObject):
+    a = (command.args or "").strip()
+    if not a.isdigit():
+        return await m.answer("Формат: /addadmin ID")
+    ex("INSERT OR IGNORE INTO admins(id) VALUES(?)", (int(a),))
+    await m.answer("Админ добавлен")
+
+
+@adm.message(Command("deladmin"))
+async def c_deladmin(m: Message, command: CommandObject):
+    a = (command.args or "").strip()
+    if not a.isdigit() or int(a) in SEED_ADMINS:
+        return await m.answer("Формат: /deladmin ID (главных админов удалить нельзя)")
+    ex("DELETE FROM admins WHERE id=?", (int(a),))
+    await m.answer("Админ удалён")
+
+
+@adm.message(Command("stat"))
+async def c_stat(m: Message):
+    day0 = int(datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+
+    def n(sql, a=()):
+        return q1(sql, a)["c"]
+
+    open_reports = n("SELECT COUNT(*) c FROM reports WHERE status='open'")
+    await m.answer(
+        f"{E('stats')} <b>Статистика бота</b>\n\n"
+        f"Всего пользователей: {n('SELECT COUNT(*) c FROM users')}\n"
+        f"Запустили (прошли капчу): {n('SELECT COUNT(*) c FROM users WHERE captcha_ok=1')}\n"
+        f"Заблокировали бота: {n('SELECT COUNT(*) c FROM users WHERE blocked=1')}\n"
+        f"Новых сегодня: {n('SELECT COUNT(*) c FROM users WHERE joined>=?', (day0,))}\n"
+        f"Заходили сегодня: {n('SELECT COUNT(*) c FROM users WHERE last_seen>=?', (day0,))}\n"
+        f"Забанено: {n('SELECT COUNT(*) c FROM users WHERE banned=1')}\n"
+        f"Публикаций: {n('SELECT COUNT(*) c FROM posts WHERE deleted=0')}\n"
+        f"Книг: {n('SELECT COUNT(*) c FROM books')}\n"
+        f"Открытых жалоб: {open_reports}")
+
+
+@adm.message(F.text.regexp(r"^/set_(naproverke|verified|neproveren|premium)_(\S+)"))
+async def c_set_status(m: Message):
+    r = re.match(r"^/set_(naproverke|verified|neproveren|premium)_(\S+)", m.text)
+    status = {"naproverke": "review", "verified": "verified", "neproveren": "none", "premium": "premium"}[r.group(1)]
+    u = resolve(r.group(2))
+    if not u:
+        return await m.answer("Пользователь не найден")
+    ex("UPDATE users SET status=? WHERE id=?", (status, u["id"]))
+    await m.answer(f"{E(status)} Статус {esc(u['alias'])}: {ST[status]}")
+
+
+@adm.message(Command("m"))
+async def c_mail(m: Message, command: CommandObject):
+    a = (command.args or "").strip()
+    if not a:
+        return await m.answer("Формат: /m USER_ID текст — одному, /m текст — всем")
+    parts = a.split(None, 1)
+    mid = f"{m.message_id}{random.randint(100, 999)}"
+    mails[mid] = []
+    if parts[0].isdigit() and len(parts) == 2:
+        sent = await safe_send(int(parts[0]), f"{E('support')} <b>Сообщение от администрации</b>\n\n{esc(parts[1])}")
+        if not sent:
+            return await m.answer("Не удалось отправить")
+        mails[mid].append((sent.chat.id, sent.message_id))
+        return await m.answer("Отправлено", reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[B("Отменить (удалить)", f"a:undo:{mid}", "delete")]]))
+    spawn(mass_mail(m.chat.id, mid, a))
+    await m.answer("Рассылка запущена…")
+
+
+async def mass_mail(admin_id, mid, text):
+    ids = [r["id"] for r in q("SELECT id FROM users WHERE captcha_ok=1 AND banned=0 AND blocked=0")]
+    for uid in ids:
+        s = await safe_send(uid, f"{E('support')} <b>Сообщение от администрации</b>\n\n{esc(text)}")
+        if s:
+            mails[mid].append((s.chat.id, s.message_id))
+        await asyncio.sleep(0.05)
+    await safe_send(admin_id, f"Рассылка завершена: доставлено {len(mails[mid])} из {len(ids)}",
+                    InlineKeyboardMarkup(inline_keyboard=[[B("Отменить (удалить у всех)", f"a:undo:{mid}", "delete")]]))
+
+
+async def undo_mail(admin_id, mid):
+    items = mails.pop(mid, [])
+    for chat, msg in items:
+        try:
+            await bot.delete_message(chat, msg)
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+        except Exception:
+            pass
+        await asyncio.sleep(0.05)
+    await safe_send(admin_id, f"Рассылка отменена, удалено сообщений: {len(items)}")
+
+
+# --- база
+@adm.message(Command("getbd", ignore_case=True))
+async def c_getbd(m: Message):
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
+    tmp.close()
+    dst = sqlite3.connect(tmp.name)
+    db.backup(dst)
+    dst.close()
+    await m.answer_document(FSInputFile(tmp.name, filename=f"quill_{datetime.now(TZ):%Y%m%d_%H%M}.db"),
+                            caption="Резервная копия базы Quill")
+    os.remove(tmp.name)
+
+
+@adm.message(Command("importbd", ignore_case=True))
+async def c_importbd(m: Message):
+    pending[m.from_user.id] = {"act": "import"}
+    await m.answer("Отправьте файл базы (.db). Текущая база будет заменена. Отмена — /cancel")
+
+
+@adm.message(F.document)
+async def on_doc(m: Message):
+    uid = m.from_user.id
+    if not (pending.get(uid, {}).get("act") == "import" or (m.caption or "").lower().startswith("/importbd")):
+        return
+    pending.pop(uid, None)
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
+    tmp.close()
+    try:
+        await bot.download(m.document, destination=tmp.name)
+        chk = sqlite3.connect(tmp.name)
+        tables = {r[0] for r in chk.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        chk.close()
+        if not {"users", "posts", "books"} <= tables:
+            return await m.answer("Это не база Quill (нет таблиц users/posts/books)")
+        db.close()
+        shutil.copy(tmp.name, DB_PATH)
+        open_db()
+        await m.answer(f"{E('verified')} База импортирована. Пользователей: {q1('SELECT COUNT(*) c FROM users')['c']}, "
+                       f"постов: {q1('SELECT COUNT(*) c FROM posts')['c']}, книг: {q1('SELECT COUNT(*) c FROM books')['c']}")
+    except Exception as e:
+        try:
+            open_db()
+        except Exception:
+            pass
+        await m.answer(f"Ошибка импорта: {esc(e)}")
+    finally:
+        try:
+            os.remove(tmp.name)
+        except Exception:
+            pass
+
+
+# --- кнопки админов
+@adm.callback_query(F.data.startswith("a:"))
+async def a_cb(cb: CallbackQuery):
+    a = cb.data.split(":")[1:]
+    k = a[0]
+    arg = a[1] if len(a) > 1 else ""
+    x = int(arg) if arg.lstrip("-").isdigit() else 0
+    aid = cb.from_user.id
+
+    if k == "rep":
+        if post(x):
+            text, rows = report_panel(x)
+            await bot.send_message(aid, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        return await cb.answer()
+    if k == "w":
+        return await cb.answer(await do_warn(x, "по жалобе"), show_alert=True)
+    if k == "b":
+        return await cb.answer(await do_ban(x, "по жалобе"), show_alert=True)
+    if k == "m":
+        return await cb.answer(await do_mute(x, 3600), show_alert=True)
+    if k == "dp":
+        await remove_post(x, True)
+        return await cb.answer("Пост удалён", show_alert=True)
+    if k == "t":
+        await cb.answer()
+        return await bot.send_document(aid, BufferedInputFile(export_txt(x), filename=f"posts_{x}.txt"))
+    if k == "i":
+        u = user(x)
+        await cb.answer()
+        return await bot.send_message(aid, info_text(u) if u else "Не найден")
+    if k == "x":
+        ex("UPDATE reports SET status='closed' WHERE post_id=?", (x,))
+        return await cb.answer("Жалобы закрыты", show_alert=True)
+    if k == "sr":
+        pending[aid] = {"act": "admin_reply", "to": x}
+        await cb.answer()
+        return await bot.send_message(aid, "Напишите ответ пользователю одним сообщением (отмена — /cancel)")
+    if k == "cok":
+        ex("UPDATE users SET captcha_failed=0, unban_req=0, banned=0 WHERE id=?", (x,))
+        await safe_send(x, f"{E('verified')} Заявка одобрена. Нажмите /start, чтобы пройти капчу заново.")
+        return await cb.answer("Разбанен", show_alert=True)
+    if k == "cno":
+        ex("UPDATE users SET unban_req=2 WHERE id=?", (x,))
+        await safe_send(x, "Заявка на разбан отклонена.")
+        return await cb.answer("Отклонено", show_alert=True)
+    if k == "undo":
+        await cb.answer("Отменяю…")
+        spawn(undo_mail(aid, arg))
+
+
+# ----------------------------------------------------------------- запуск
+async def main():
+    global bot
+    if not TOKEN:
+        raise SystemExit("Не задана переменная окружения BOT_TOKEN")
+    open_db()
+    bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True))
+    dp.message.filter(F.chat.type == "private")
+    dp.message.outer_middleware(Guard())
+    dp.callback_query.outer_middleware(Guard())
+    dp.include_router(adm)
+    await bot.delete_webhook(drop_pending_updates=False)
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
