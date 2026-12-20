@@ -67,7 +67,7 @@ LAST = {"dump": ""}
 CACHE = {"t": 0, "svc": {}, "cats": [], "mode": "order",
          "list": {"ids": [], "title": "", "back": "new", "page": 0}}
 PER = 8
-NOTIF_PREFIXES = ("r:", "ac:", "aq:", "ax:", "mk:")   # кнопки под уведомлениями
+NOTIF_PREFIXES = ("r:", "ac:", "aq:", "ax:", "mk:", "al:")   # кнопки под уведомлениями
 
 STATUS = {"In progress": "🔄 В процессе", "Completed": "✅ Выполнен", "Awaiting": "⏳ Ожидает",
           "Canceled": "❌ Отменён", "Fail": "⚠️ Ошибка", "Partial": "◐ Частично"}
@@ -97,6 +97,9 @@ def db_init():
     CREATE TABLE IF NOT EXISTS messages(
         id INTEGER PRIMARY KEY AUTOINCREMENT, t INTEGER, chat TEXT, who TEXT,
         lot TEXT, text TEXT, link TEXT, out INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS lots_cfg(
+        lot_id TEXT PRIMARY KEY, name TEXT, sid INTEGER, qty INTEGER,
+        svc_name TEXT, active INTEGER DEFAULT 0);
     CREATE INDEX IF NOT EXISTS ix_orders_chat ON orders(chat, link);
     CREATE INDEX IF NOT EXISTS ix_msg_chat ON messages(chat, id);
     """)
@@ -110,9 +113,6 @@ def load():
                 S[row["key"]] = json.loads(row["value"])
             except Exception:
                 pass
-    S["rules"] = [{"id": x["id"], "lot": x["lot"], "sid": x["sid"], "qty": x["qty"],
-                   "name": x["name"], "on": bool(x["active"])}
-                  for x in db.execute("SELECT * FROM rules ORDER BY id")]
 
 
 def save():
@@ -250,16 +250,17 @@ def err_of(data):
 
 # ---------- главное меню ----------
 async def show_main(note: str = ""):
-    text = (f"<b>Главное меню</b>\n\nУведомления: {onoff(S['notify'])}\n"
-            f"Автоответ: {onoff(S['auto'])}\nВечный онлайн: {onoff(S['online'])}\n"
-            f"Автозаказ: {onoff(S['auto_order'])}" + stats())
+    mode = "сразу" if S["auto_mode"] == "auto" else "с подтверждением"
+    text = (f"<b>Главное меню</b>\n\n🔔 Уведомления: {onoff(S['notify'])}\n"
+            f"🟢 Онлайн: {onoff(S['online'])}\n"
+            f"🤖 Автозаказы: {onoff(S['auto_order'])} ({mode})" + stats())
     if note:
         text += f"\n\n{note}"
     await show(text, kb(
-        [("🛒 Новая накрутка", "new"), ("📦 Заказы", "orders")],
-        [("🤖 Автозаказы", "rules"), ("💰 Баланс", "balance")],
-        [("👤 Профиль", "profile"), ("📥 Входящие", "inbox")],
-        [("⚙️ Настройки", "settings"), ("⏹ Остановить", "stop")],
+        [("🎒 Лоты", "lots"), ("🛒 Накрутка", "new")],
+        [("📥 Входящие", "inbox"), ("📦 Заказы", "orders")],
+        [("💰 Баланс", "balance"), ("👤 Профиль", "profile")],
+        [("⚙️ Настройки", "settings"), ("⏹ Стоп", "stop")],
     ))
 
 
@@ -352,8 +353,10 @@ async def auto_text_save(m: Message, state: FSMContext):
 
 @r.callback_query(F.data == "diag")
 async def diag(c: CallbackQuery):
-    d = LAST["dump"] or "Событий ещё не было. Напишите в чат Playerok тестовое сообщение."
-    await show(f"<b>Последнее событие Playerok</b>\n<pre>{e(clean(d))[:3300]}</pre>",
+    ev = LAST["dump"] or "событий ещё не было"
+    lot = LAST.get("lot") or "лоты ещё не загружались"
+    await show(f"<b>Диагностика</b>\n\n<b>Событие чата:</b>\n<pre>{e(clean(ev))[:1500]}</pre>\n"
+               f"<b>Лот:</b>\n<pre>{e(clean(lot))[:1500]}</pre>",
                kb([("🔄 Обновить", "diag")], back_row("settings")))
     await c.answer()
 
@@ -484,9 +487,8 @@ class Order(StatesGroup):
     qty = State()
 
 
-class RuleSt(StatesGroup):
+class LotSt(StatesGroup):
     qty = State()
-    lot = State()
 
 
 class AutoQty(StatesGroup):
@@ -522,14 +524,6 @@ async def new_order(c: CallbackQuery, state: FSMContext):
     await c.answer()
 
 
-@r.callback_query(F.data == "rule_new")
-async def rule_new(c: CallbackQuery, state: FSMContext):
-    await state.clear()
-    CACHE["mode"] = "rule"
-    await show_cats(0)
-    await c.answer()
-
-
 @r.callback_query(F.data.startswith("cp:"))
 async def cat_page(c: CallbackQuery):
     await show_cats(int(c.data[3:]))
@@ -550,13 +544,14 @@ async def show_cats(page: int):
             for i in range(page * PER, min(len(cats), (page + 1) * PER))]
     rows.append(nav(page, last, "cp"))
     rows.append([("🔎 Поиск услуги", "search")])
-    rows.append(back_row("menu" if CACHE["mode"] == "order" else "rules"))
-    title = "накрутки" if CACHE["mode"] == "order" else "для правила автозаказа"
+    back = "menu" if CACHE["mode"] == "order" else f"lc:{CACHE.get('lot_id')}"
+    rows.append(back_row(back))
+    title = "накрутки" if CACHE["mode"] == "order" else "для лота"
     await show(f"<b>Выберите категорию {title}</b>", kb(*rows))
 
 
 def list_back():
-    return "new" if CACHE["mode"] == "order" else "rule_new"
+    return "new" if CACHE["mode"] == "order" else f"lf:{CACHE.get('lot_id')}"
 
 
 @r.callback_query(F.data.startswith("ct:"))
@@ -627,7 +622,7 @@ async def service_info(c: CallbackQuery):
             f"Цена за 1000: {e(s['rate'])}\nМин: {e(s['min'])}  Макс: {e(s['max'])}\n"
             f"Рефилл: {'да' if s.get('refill') else 'нет'}  "
             f"Отмена: {'да' if s.get('cancel') else 'нет'}")
-    action = ([("✅ Выбрать для правила", f"rs:{sid}")] if CACHE["mode"] == "rule"
+    action = ([("✅ Выбрать для лота", f"ls:{sid}")] if CACHE["mode"] == "lot"
               else [("➡️ Заказать", f"go:{sid}")])
     await show(text, kb(action, back_row(f"lp:{CACHE['list']['page']}")))
     await c.answer()
@@ -837,32 +832,162 @@ async def order_cancel(c: CallbackQuery):
     await order_detail(c)
 
 
-# ---------- автозаказы: правила ----------
-def lot_label(lot):
-    return "все лоты" if lot == "*" else lot
+# ---------- 🎒 Лоты ----------
+def get_cfg(lot_id):
+    row = db.execute("SELECT * FROM lots_cfg WHERE lot_id = ?", (lot_id,)).fetchone()
+    return dict(row) if row else None
 
 
-async def show_rules():
-    mode = "создавать сразу" if S["auto_mode"] == "auto" else "с подтверждением"
-    text = (f"<b>Автозаказы</b>\n\nАвтозаказ: {onoff(S['auto_order'])}\nРежим: {mode}\n\n"
-            f"Когда покупатель присылает ссылку, бот находит правило по названию лота "
-            f"и создаёт заказ с фиксированным количеством.")
+def cfg_enabled():
+    return [dict(x) for x in db.execute(
+        "SELECT * FROM lots_cfg WHERE active = 1 AND sid IS NOT NULL ORDER BY name")]
+
+
+def save_cfg(lot_id, name, sid, qty, svc_name, active=1):
+    db.execute(
+        "INSERT INTO lots_cfg(lot_id, name, sid, qty, svc_name, active) VALUES(?,?,?,?,?,?) "
+        "ON CONFLICT(lot_id) DO UPDATE SET name = excluded.name, sid = excluded.sid, "
+        "qty = excluded.qty, svc_name = excluded.svc_name, active = excluded.active",
+        (lot_id, name, sid, qty, svc_name, active))
+    db.commit()
+
+
+def match_cfg(lot):
+    """Находит настройку автозаказа по названию лота из чата."""
+    if not lot:
+        return None
+    l = lot.lower().strip()
+    best = None
+    for c in cfg_enabled():
+        n = (c["name"] or "").lower().strip()
+        if n == l:
+            return c
+        if n and (n in l or l in n):
+            best = best or c
+    return best
+
+
+def lot_is_active(it):
+    st = getattr(it, "status", None)
+    if st is None:
+        return None
+    name = str(getattr(st, "name", None) or st).split(".")[-1].lower()
+    return name in ("approved", "active", "published", "on_sale", "visible")
+
+
+LOT_CACHE = {"t": 0, "items": [], "by_id": {}, "obj": {}, "page": 0}
+LOT_PER = 6
+
+
+async def fetch_lots(force=False):
+    if not force and LOT_CACHE["items"] and time.time() - LOT_CACHE["t"] < 60:
+        return
+    items, objs = [], {}
+    async for it in pk.items.iter_self():
+        lid = str(getattr(it, "id", "") or "")
+        if not lid:
+            continue
+        objs[lid] = it
+        st = getattr(it, "status", None)
+        items.append({"id": lid,
+                      "name": str(getattr(it, "name", None) or getattr(it, "title", None) or lid),
+                      "active": lot_is_active(it),
+                      "status": str(getattr(st, "name", None) or st) if st is not None else "?",
+                      "price": getattr(it, "price", None)})
+        if len(items) >= 100:
+            break
+    items.sort(key=lambda x: (x["active"] is not True, x["name"].lower()))
+    if items:
+        LAST["lot"] = dump(objs[items[0]["id"]])
+    LOT_CACHE.update(t=time.time(), items=items, by_id={x["id"]: x for x in items}, obj=objs)
+
+
+async def show_lots(page=0, force=False):
+    try:
+        await fetch_lots(force)
+    except Exception as ex:
+        return await show(f"Не удалось получить лоты:\n<code>{e(clean(ex))}</code>\n\n"
+                          f"Откройте «⚙️ Настройки → 🔧 Диагностика» и пришлите мне экран.",
+                          kb([("🔄 Повторить", "lr:0")], back_row()))
+    items = LOT_CACHE["items"]
+    cfgs = {x["lot_id"]: dict(x) for x in db.execute("SELECT * FROM lots_cfg")}
+    act = sum(1 for x in items if x["active"] is True)
+    last = max(0, (len(items) - 1) // LOT_PER)
+    page = max(0, min(page, last))
+    LOT_CACHE["page"] = page
     rows = []
-    for ru in S["rules"]:
-        icon = "✅" if ru["on"] else "⏸"
-        rows.append([(f"{icon} {lot_label(ru['lot'])[:16]} → {ru['name'][:14]} ×{ru['qty']}",
-                      f"ru:{ru['id']}")])
-    rows.append([("➕ Добавить правило", "rule_new")])
-    rows.append([(f"🤖 Автозаказ: {onoff(S['auto_order'])}", "t_aorder")])
+    for it in items[page * LOT_PER:(page + 1) * LOT_PER]:
+        ico = "🟢" if it["active"] is True else ("⚪" if it["active"] is False else "❔")
+        c = cfgs.get(it["id"])
+        mark = " 🤖" if c and c["active"] else ""
+        rows.append([(f"{ico} {it['name'][:30]}{mark}", f"lc:{it['id']}")])
+    if items:
+        rows.append(nav(page, last, "lg"))
+    rows.append([("⏸ Остановить все автозаказы", "t_aorder")] if S["auto_order"]
+                else [("▶️ Включить автозаказы", "t_aorder")])
+    mode = "сразу" if S["auto_mode"] == "auto" else "с подтверждением"
     rows.append([(f"⚙️ Режим: {mode}", "t_amode")])
-    rows.append(back_row())
+    rows.append([("🔄 Обновить", f"lr:{page}"), ("⬅️ Назад", "menu")])
+    head = (f"🎒 <b>Лоты</b>  🟢 {act} · ⚪ {len(items) - act}\n\n"
+            f"Автозаказы: {'✅ работают' if S['auto_order'] else '⏸ остановлены'}\n"
+            f"🤖 — у лота настроен и включён автозаказ.")
+    if not items:
+        head += "\n\nЛотов не найдено."
+    await show(head, kb(*rows))
+
+
+async def show_lot_card(lot_id, note=""):
+    it = LOT_CACHE["by_id"].get(lot_id)
+    if not it:
+        return await show_lots(LOT_CACHE["page"], True)
+    c = get_cfg(lot_id)
+    st = ("🟢 активен" if it["active"] is True
+          else "⚪ неактивен" if it["active"] is False else "❔ статус неизвестен")
+    price = f"\nЦена: {e(it['price'])}" if it.get("price") not in (None, "") else ""
+    if c and c["sid"]:
+        cfg_t = (f"Накрутка: {e(c['svc_name'])}\nКоличество: {c['qty']}\n"
+                 f"Автозаказ: {onoff(c['active'])}")
+    else:
+        cfg_t = "Накрутка не выбрана"
+    text = (f"🎒 <b>{e(it['name'])}</b>\n{st} ({e(it['status'])}){price}\n\n"
+            f"<b>Автозаказ для этого лота</b>\n{cfg_t}")
+    if note:
+        text += f"\n\n{note}"
+    rows = [[("🔧 Накрутка и количество", f"lf:{lot_id}")]]
+    if c and c["sid"]:
+        rows.append([(f"🤖 Автозаказ: {onoff(c['active'])}", f"la:{lot_id}")])
+    if it["active"] is not True:
+        rows.append([("🚀 Выставить лот", f"lu:{lot_id}")])
+    if c:
+        rows.append([("🗑 Сбросить настройки", f"lx:{lot_id}")])
+    rows.append(back_row(f"lg:{LOT_CACHE['page']}"))
     await show(text, kb(*rows))
 
 
-@r.callback_query(F.data == "rules")
-async def rules(c: CallbackQuery, state: FSMContext):
+@r.callback_query(F.data == "lots")
+async def lots(c: CallbackQuery, state: FSMContext):
     await state.clear()
-    await show_rules()
+    await show_lots(0)
+    await c.answer()
+
+
+@r.callback_query(F.data.startswith("lg:"))
+async def lots_page(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show_lots(int(c.data[3:]))
+    await c.answer()
+
+
+@r.callback_query(F.data.startswith("lr:"))
+async def lots_refresh(c: CallbackQuery):
+    await show_lots(int(c.data[3:]), True)
+    await c.answer("Обновлено")
+
+
+@r.callback_query(F.data.startswith("lc:"))
+async def lot_card(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show_lot_card(c.data[3:])
     await c.answer()
 
 
@@ -870,128 +995,106 @@ async def rules(c: CallbackQuery, state: FSMContext):
 async def t_aorder(c: CallbackQuery):
     S["auto_order"] = not S["auto_order"]
     save()
-    await show_rules()
-    await c.answer()
+    await show_lots(LOT_CACHE["page"])
+    await c.answer("Автозаказы включены" if S["auto_order"] else "Все автозаказы остановлены")
 
 
 @r.callback_query(F.data == "t_amode")
 async def t_amode(c: CallbackQuery):
     S["auto_mode"] = "confirm" if S["auto_mode"] == "auto" else "auto"
     save()
-    await show_rules()
+    await show_lots(LOT_CACHE["page"])
     await c.answer()
 
 
-def get_rule(rid):
-    return next((x for x in S["rules"] if str(x["id"]) == str(rid)), None)
-
-
-@r.callback_query(F.data.startswith("ru:"))
-async def rule_detail(c: CallbackQuery):
-    ru = get_rule(c.data[3:])
-    if not ru:
-        await c.answer("Правило не найдено", show_alert=True)
-        return
-    text = (f"<b>Правило #{ru['id']}</b>\n\nЛот: {e(lot_label(ru['lot']))}\n"
-            f"Услуга: {e(ru['name'])}\nКоличество: {ru['qty']}\n"
-            f"Состояние: {onoff(ru['on'])}")
-    await show(text, kb([("⏯ Вкл/выкл", f"rt:{ru['id']}"), ("🗑 Удалить", f"rd:{ru['id']}")],
-                        back_row("rules")))
+@r.callback_query(F.data.startswith("lf:"))
+async def lot_config(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    CACHE["mode"] = "lot"
+    CACHE["lot_id"] = c.data[3:]
+    await show_cats(0)
     await c.answer()
 
 
-@r.callback_query(F.data.startswith("rt:"))
-async def rule_toggle(c: CallbackQuery):
-    ru = get_rule(c.data[3:])
-    if ru:
-        ru["on"] = not ru["on"]
-        db.execute("UPDATE rules SET active = ? WHERE id = ?", (int(ru["on"]), ru["id"]))
-        db.commit()
-    await show_rules()
-    await c.answer()
-
-
-@r.callback_query(F.data.startswith("rd:"))
-async def rule_delete(c: CallbackQuery):
-    S["rules"] = [x for x in S["rules"] if str(x["id"]) != c.data[3:]]
-    db.execute("DELETE FROM rules WHERE id = ?", (c.data[3:],))
-    db.commit()
-    await show_rules()
-    await c.answer("Удалено")
-
-
-@r.callback_query(F.data.startswith("rs:"))
-async def rule_service(c: CallbackQuery, state: FSMContext):
+@r.callback_query(F.data.startswith("ls:"))
+async def lot_service(c: CallbackQuery, state: FSMContext):
     sid = int(c.data[3:])
     s = CACHE["svc"][sid]
-    await state.set_state(RuleSt.qty)
-    await state.update_data(sid=sid)
-    await show(qty_text(s, what="Какое количество ставить в заказ?"), qty_kb(s, sid))
+    await state.set_state(LotSt.qty)
+    await state.update_data(sid=sid, lot_id=CACHE.get("lot_id"))
+    await show(qty_text(s, what="Сколько накручивать в каждом заказе этого лота?"), qty_kb(s, sid))
     await c.answer()
 
 
-async def rule_ask_lot(state: FSMContext, n: int):
-    await state.update_data(qty=n)
-    await state.set_state(RuleSt.lot)
-    await show("📦 Напишите название лота (или его часть), для которого действует правило. "
-               "Регистр не важен.\nНапример: <i>подписчики</i>.",
-               kb([("🌐 Для всех лотов", "lot_all")], back_row("rules", "✖️ Отмена")))
+async def lot_finish(state: FSMContext, n: int):
+    d = await state.get_data()
+    s = CACHE["svc"][d["sid"]]
+    lot_id = d["lot_id"]
+    name = LOT_CACHE["by_id"].get(lot_id, {}).get("name", lot_id)
+    save_cfg(lot_id, name, d["sid"], n, s["name"])
+    await state.clear()
+    await show_lot_card(lot_id, "✅ Сохранено. Автозаказ для этого лота включён.")
 
 
-@r.message(RuleSt.qty, F.text)
-async def rule_qty_text(m: Message, state: FSMContext):
+@r.message(LotSt.qty, F.text)
+async def lot_qty_text(m: Message, state: FSMContext):
     await del_msg(m)
     sid = (await state.get_data())["sid"]
     s = CACHE["svc"][sid]
     n, note = parse_qty(s, m.text)
     if note:
-        return await show(qty_text(s, note, "Какое количество ставить в заказ?"), qty_kb(s, sid))
-    await rule_ask_lot(state, n)
+        return await show(qty_text(s, note, "Сколько накручивать в каждом заказе этого лота?"),
+                          qty_kb(s, sid))
+    await lot_finish(state, n)
 
 
-@r.callback_query(RuleSt.qty, F.data.startswith("q:"))
-async def rule_qty_btn(c: CallbackQuery, state: FSMContext):
-    await rule_ask_lot(state, int(c.data[2:]))
+@r.callback_query(LotSt.qty, F.data.startswith("q:"))
+async def lot_qty_btn(c: CallbackQuery, state: FSMContext):
+    await lot_finish(state, int(c.data[2:]))
     await c.answer()
 
 
-async def save_rule(state: FSMContext, lot: str):
-    d = await state.get_data()
-    s = CACHE["svc"][d["sid"]]
-    cur = db.execute("INSERT INTO rules(lot, sid, qty, name, active) VALUES(?,?,?,?,1)",
-                     (lot, d["sid"], d["qty"], s["name"]))
+@r.callback_query(F.data.startswith("la:"))
+async def lot_toggle(c: CallbackQuery):
+    lot_id = c.data[3:]
+    c0 = get_cfg(lot_id)
+    if not c0 or not c0["sid"]:
+        return await c.answer("Сначала выберите накрутку и количество", show_alert=True)
+    db.execute("UPDATE lots_cfg SET active = ? WHERE lot_id = ?", (0 if c0["active"] else 1, lot_id))
     db.commit()
-    S["rules"].append({"id": cur.lastrowid, "lot": lot, "sid": d["sid"], "qty": d["qty"],
-                       "name": s["name"], "on": True})
-    await state.clear()
-    await show_rules()
-
-
-@r.message(RuleSt.lot, F.text)
-async def rule_lot_text(m: Message, state: FSMContext):
-    await del_msg(m)
-    await save_rule(state, m.text.strip())
-
-
-@r.callback_query(RuleSt.lot, F.data == "lot_all")
-async def rule_lot_all(c: CallbackQuery, state: FSMContext):
-    await save_rule(state, "*")
+    await show_lot_card(lot_id)
     await c.answer()
+
+
+@r.callback_query(F.data.startswith("lx:"))
+async def lot_reset(c: CallbackQuery):
+    lot_id = c.data[3:]
+    db.execute("DELETE FROM lots_cfg WHERE lot_id = ?", (lot_id,))
+    db.commit()
+    await show_lot_card(lot_id, "🗑 Настройки сброшены.")
+    await c.answer()
+
+
+@r.callback_query(F.data.startswith("lu:"))
+async def lot_publish(c: CallbackQuery):
+    lot_id = c.data[3:]
+    obj = LOT_CACHE["obj"].get(lot_id)
+    if obj is None:
+        await show_lots(LOT_CACHE["page"], True)
+        return await c.answer("Список устарел, обновил", show_alert=True)
+    try:
+        try:
+            await obj.publish(premium=False)
+        except TypeError:
+            await obj.publish()
+        await c.answer("🚀 Лот отправлен на публикацию", show_alert=True)
+        await fetch_lots(True)
+    except Exception as ex:
+        await c.answer(clean(ex)[:180], show_alert=True)
+    await show_lot_card(lot_id)
 
 
 # ---------- автозаказ по ссылке из чата ----------
-def match_rule(lot):
-    best = None
-    for ru in S["rules"]:
-        if not ru["on"]:
-            continue
-        if ru["lot"] == "*":
-            best = best or ru            # общее правило - запасной вариант
-        elif lot and ru["lot"].lower() in lot.lower():
-            return ru                    # правило под конкретный лот важнее
-    return best
-
-
 def find_link(text: str):
     m = URL_RE.search(text or "")
     return m.group(0).rstrip(".,;:!?)»") if m else None
@@ -1043,36 +1146,69 @@ def retry_kb(tok):
     return kb([("🔢 Своё количество", f"aq:{tok}"), ("✖️ Пропустить", f"ax:{tok}")])
 
 
+def pending_head(p) -> str:
+    return (f"🔗 Ссылка от <b>{e(p['who'])}</b>\n{e(p['link'])}\n"
+            f"📦 Лот: {e(p['lot'] or 'не определён')}")
+
+
+async def dispatch_pending(tok: str, edit_msg=None):
+    """Заявка с выбранной накруткой: создаём сразу или просим подтверждение."""
+    p = PENDING[tok]
+    head = pending_head(p)
+    if S["auto_mode"] == "auto":
+        res = await execute_pending(tok)
+        text, markup = f"{head}\n\n{res}", (retry_kb(tok) if tok in PENDING else None)
+    else:
+        cost, name = "", ""
+        try:
+            await load_services()
+            s = CACHE["svc"][p["sid"]]
+            name = s["name"]
+            cost = f"\nПримерная стоимость: {float(s['rate']) * p['qty'] / 1000:.4f}"
+        except Exception:
+            pass
+        text = f"{head}\n\nНакрутка: {e(name)} ×{p['qty']}{cost}"
+        markup = kb([("✅ Создать", f"ac:{tok}")],
+                    [("🔢 Своё количество", f"aq:{tok}"), ("✖️ Пропустить", f"ax:{tok}")])
+    if edit_msg is not None:
+        try:
+            await edit_msg.edit_text(text, reply_markup=markup)
+            return
+        except TelegramBadRequest:
+            pass
+    await bot.send_message(OWNER_ID, text, reply_markup=markup)
+
+
 async def process_link(chat_id: str, who: str, lot, link: str):
     if order_exists(chat_id, link):
         return                                     # на эту ссылку уже делали заказ
-    rule = match_rule(lot) if S["auto_order"] else None
     tok = new_token()
-    head = f"🔗 Ссылка от <b>{e(who)}</b>\n{e(link)}\n📦 Лот: {e(lot or 'не определён')}"
-    if not rule:
-        PENDING[tok] = {"chat": chat_id, "link": link, "who": who, "lot": lot}
-        why = "Правило для лота не найдено." if S["auto_order"] else "Автозаказ выключен."
-        await bot.send_message(OWNER_ID, f"{head}\n\n{why}",
-                               reply_markup=kb([("🛒 Создать заказ вручную", f"mk:{tok}")]))
-        return
-    PENDING[tok] = {"chat": chat_id, "link": link, "who": who, "lot": lot,
-                    "sid": rule["sid"], "qty": rule["qty"]}
-    if S["auto_mode"] == "auto":
-        res = await execute_pending(tok)
-        await bot.send_message(OWNER_ID, f"{head}\n\n{res}",
-                               reply_markup=retry_kb(tok) if tok in PENDING else None)
-        return
-    cost = ""
-    try:
-        await load_services()
-        s = CACHE["svc"][rule["sid"]]
-        cost = f"\nПримерная стоимость: {float(s['rate']) * rule['qty'] / 1000:.4f}"
-    except Exception:
-        pass
-    await bot.send_message(
-        OWNER_ID, f"{head}\n\nПравило: {e(rule['name'])} ×{rule['qty']}{cost}",
-        reply_markup=kb([("✅ Создать", f"ac:{tok}")],
-                        [("🔢 Своё количество", f"aq:{tok}"), ("✖️ Пропустить", f"ax:{tok}")]))
+    PENDING[tok] = {"chat": chat_id, "link": link, "who": who, "lot": lot}
+    cfg = match_cfg(lot) if S["auto_order"] else None
+    if cfg:
+        PENDING[tok].update(sid=cfg["sid"], qty=cfg["qty"])
+        return await dispatch_pending(tok)
+    rows = []
+    if S["auto_order"]:
+        for c in cfg_enabled()[:6]:
+            rows.append([(f"🎒 {c['name'][:24]} ×{c['qty']}", f"al:{tok}:{c['lot_id']}")])
+        why = ("Не смог определить лот. Выберите, для какого создать заказ."
+               if rows else "Нет лотов с включённым автозаказом (раздел «🎒 Лоты»).")
+    else:
+        why = "Автозаказы остановлены."
+    rows.append([("🛒 Вручную", f"mk:{tok}"), ("✖️ Пропустить", f"ax:{tok}")])
+    await bot.send_message(OWNER_ID, f"{pending_head(PENDING[tok])}\n\n{why}", reply_markup=kb(*rows))
+
+
+@r.callback_query(F.data.startswith("al:"))
+async def pick_lot_for_link(c: CallbackQuery):
+    _, tok, lot_id = c.data.split(":", 2)
+    p, cfg = PENDING.get(tok), get_cfg(lot_id)
+    if not p or not cfg:
+        return await c.answer("Заявка устарела", show_alert=True)
+    p.update(sid=cfg["sid"], qty=cfg["qty"], lot=p["lot"] or cfg["name"])
+    await c.answer()
+    await dispatch_pending(tok, c.message)
 
 
 @r.callback_query(F.data.startswith("ac:"))
