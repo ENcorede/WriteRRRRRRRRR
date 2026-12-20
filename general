@@ -1,21 +1,22 @@
 """
-Playerok + накрутка (smmway.ru API) -> Telegram бот. Всё управление в одном редактируемом меню.
+Playerok + накрутка (smmway.ru API) -> Telegram бот. Управление в меню.
+Все данные (настройки, правила, заказы, история сообщений) лежат в SQLite-файле daimennotak.bd на хосте.
 
 Переменные окружения на хосте:
   BOT_TOKEN  - токен Telegram-бота
   OWNER_ID   - ваш Telegram ID (бот отвечает только вам)
   KEY        - токен/golden key Playerok
   KEY2       - ключ API накрутки (smmway)
-
-Установка: pip install aiogram aiosellers
 """
 import asyncio
 import html
 import json
 import logging
 import os
+import re
+import sqlite3
 import time
-from collections import Counter, deque
+from collections import Counter
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F, Router
@@ -45,7 +46,7 @@ OWNER_ID = int(os.environ["OWNER_ID"])
 KEY = os.environ["KEY"]
 KEY2 = os.environ["KEY2"]
 SMM_URL = "https://smmway.ru/api/v2"
-STATE_FILE = "state.json"
+DB_PATH = os.getenv("DB_PATH", "daimennotak.bd")   # создаётся на хосте при первом запуске
 
 pk = Playerok(KEY)
 bot: Bot = None
@@ -54,36 +55,116 @@ r.message.filter(F.from_user.id == OWNER_ID)
 r.callback_query.filter(F.from_user.id == OWNER_ID)
 
 S = {"menu_id": None, "notify": True, "auto": False, "online": True,
-     "auto_text": "Здравствуйте! Отвечу в ближайшее время."}
-ORDERS: list = []
-INBOX = deque(maxlen=10)
+     "auto_text": "Здравствуйте! Отвечу в ближайшее время.",
+     "auto_order": False, "auto_mode": "confirm",   # confirm | auto
+     "notify_buyer": False, "rules": []}
 OUT = set()
 LAST_AUTO = {}
 AUTO_COOLDOWN = 3600
-CACHE = {"t": 0, "svc": {}, "cats": [], "list": {"ids": [], "title": "", "back": "new", "page": 0}}
+PENDING = {}          # заявки на автозаказ: токен -> данные
+ME = {"name": None}
+LAST = {"dump": ""}
+CACHE = {"t": 0, "svc": {}, "cats": [], "mode": "order",
+         "list": {"ids": [], "title": "", "back": "new", "page": 0}}
 PER = 8
+NOTIF_PREFIXES = ("r:", "ac:", "aq:", "ax:", "mk:")   # кнопки под уведомлениями
 
 STATUS = {"In progress": "🔄 В процессе", "Completed": "✅ Выполнен", "Awaiting": "⏳ Ожидает",
           "Canceled": "❌ Отменён", "Fail": "⚠️ Ошибка", "Partial": "◐ Частично"}
+URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>\"']+|"
+                    r"\b(?:t\.me|instagram\.com|youtube\.com|youtu\.be|tiktok\.com|vm\.tiktok\.com|"
+                    r"vk\.com|vk\.ru|twitter\.com|x\.com)/[^\s<>\"']+", re.I)
 
 
 # ---------- служебное ----------
+SETTING_KEYS = ["menu_id", "notify", "auto", "online", "auto_text",
+                "auto_order", "auto_mode", "notify_buyer"]
+db: sqlite3.Connection = None
+
+
+def db_init():
+    global db
+    db = sqlite3.connect(DB_PATH, check_same_thread=False)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE IF NOT EXISTS rules(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, lot TEXT, sid INTEGER, qty INTEGER,
+        name TEXT, active INTEGER DEFAULT 1);
+    CREATE TABLE IF NOT EXISTS orders(
+        id INTEGER PRIMARY KEY, name TEXT, link TEXT, qty INTEGER, refill INTEGER,
+        cancel INTEGER, t INTEGER, chat TEXT, sid INTEGER);
+    CREATE TABLE IF NOT EXISTS messages(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, t INTEGER, chat TEXT, who TEXT,
+        lot TEXT, text TEXT, link TEXT, out INTEGER DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS ix_orders_chat ON orders(chat, link);
+    CREATE INDEX IF NOT EXISTS ix_msg_chat ON messages(chat, id);
+    """)
+    db.commit()
+
+
 def load():
-    try:
-        with open(STATE_FILE, encoding="utf-8") as f:
-            d = json.load(f)
-        S.update(d.get("settings", {}))
-        ORDERS.extend(d.get("orders", []))
-    except Exception:
-        pass
+    for row in db.execute("SELECT key, value FROM settings"):
+        if row["key"] in SETTING_KEYS:
+            try:
+                S[row["key"]] = json.loads(row["value"])
+            except Exception:
+                pass
+    S["rules"] = [{"id": x["id"], "lot": x["lot"], "sid": x["sid"], "qty": x["qty"],
+                   "name": x["name"], "on": bool(x["active"])}
+                  for x in db.execute("SELECT * FROM rules ORDER BY id")]
 
 
 def save():
     try:
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump({"settings": S, "orders": ORDERS[-100:]}, f, ensure_ascii=False)
+        db.executemany(
+            "INSERT INTO settings(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [(k, json.dumps(S[k], ensure_ascii=False)) for k in SETTING_KEYS])
+        db.commit()
     except Exception:
         logging.exception("save failed")
+
+
+def recent_orders(n=10):
+    return [dict(x) for x in db.execute("SELECT * FROM orders ORDER BY t DESC, id DESC LIMIT ?", (n,))]
+
+
+def get_order(oid):
+    try:
+        row = db.execute("SELECT * FROM orders WHERE id = ?", (int(oid),)).fetchone()
+    except ValueError:
+        return None
+    return dict(row) if row else None
+
+
+def order_exists(chat, link) -> bool:
+    return db.execute("SELECT 1 FROM orders WHERE chat = ? AND link = ?", (chat, link)).fetchone() is not None
+
+
+def log_message(chat, who, lot, text, link, out=0):
+    try:
+        db.execute("INSERT INTO messages(t, chat, who, lot, text, link, out) VALUES(?,?,?,?,?,?,?)",
+                   (int(time.time()), chat, who, lot, text, link, out))
+        db.commit()
+    except Exception:
+        logging.exception("log_message failed")
+
+
+def log_out(chat, text):
+    log_message(str(chat), "Вы", None, text, None, out=1)
+
+
+def last_lot(chat):
+    row = db.execute("SELECT lot FROM messages WHERE chat = ? AND lot IS NOT NULL AND lot != '' "
+                     "ORDER BY id DESC LIMIT 1", (chat,)).fetchone()
+    return row["lot"] if row else None
+
+
+def stats() -> str:
+    m = db.execute("SELECT COUNT(*) FROM messages WHERE out = 0").fetchone()[0]
+    o = db.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+    return f"\n\n🗂 В базе: сообщений {m}, заказов {o}"
 
 
 def clean(text) -> str:
@@ -104,12 +185,19 @@ def kb(*rows) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows])
 
 
+EMPTY_KB = InlineKeyboardMarkup(inline_keyboard=[])
+
+
 def onoff(v) -> str:
     return "✅ вкл" if v else "❌ выкл"
 
 
+def back_row(target="menu", text="⬅️ Назад"):
+    return [(text, target)]
+
+
 async def show(text: str, markup: InlineKeyboardMarkup):
-    """Редактирует единственное меню. Новое сообщение - только если старого нет."""
+    """Редактирует текущее (последнее) меню. Новое сообщение - только если меню нет."""
     mid = S["menu_id"]
     if mid:
         try:
@@ -123,6 +211,18 @@ async def show(text: str, markup: InlineKeyboardMarkup):
                                disable_web_page_preview=True)
     S["menu_id"] = m.message_id
     save()
+
+
+async def retire_old_menu():
+    """Старое меню становится неактивным: убираем у него кнопки."""
+    mid = S["menu_id"]
+    if mid:
+        try:
+            await bot.edit_message_reply_markup(chat_id=OWNER_ID, message_id=mid,
+                                                reply_markup=EMPTY_KB)
+        except TelegramBadRequest:
+            pass
+    S["menu_id"] = None
 
 
 async def del_msg(m: Message):
@@ -148,29 +248,45 @@ def err_of(data):
     return None
 
 
-def back_row(target="menu", text="⬅️ Назад"):
-    return [(text, target)]
-
-
 # ---------- главное меню ----------
 async def show_main(note: str = ""):
     text = (f"<b>Главное меню</b>\n\nУведомления: {onoff(S['notify'])}\n"
-            f"Автоответ: {onoff(S['auto'])}\nВечный онлайн: {onoff(S['online'])}")
+            f"Автоответ: {onoff(S['auto'])}\nВечный онлайн: {onoff(S['online'])}\n"
+            f"Автозаказ: {onoff(S['auto_order'])}" + stats())
     if note:
         text += f"\n\n{note}"
     await show(text, kb(
         [("🛒 Новая накрутка", "new"), ("📦 Заказы", "orders")],
-        [("💰 Баланс", "balance"), ("👤 Профиль", "profile")],
-        [("📥 Входящие", "inbox"), ("⚙️ Настройки", "settings")],
-        [("⏹ Остановить бота", "stop")],
+        [("🤖 Автозаказы", "rules"), ("💰 Баланс", "balance")],
+        [("👤 Профиль", "profile"), ("📥 Входящие", "inbox")],
+        [("⚙️ Настройки", "settings"), ("⏹ Остановить", "stop")],
     ))
 
 
 @r.message(CommandStart())
 async def start(m: Message, state: FSMContext):
+    """/start не удаляется. Старое меню гасится, новое появляется ниже."""
     await state.clear()
-    await del_msg(m)
+    await retire_old_menu()
     await show_main()
+
+
+def is_stale(c: CallbackQuery) -> bool:
+    msg = c.message
+    if msg is None or c.data is None:
+        return False
+    if c.data.startswith(NOTIF_PREFIXES):
+        return False
+    return msg.message_id != S["menu_id"]
+
+
+@r.callback_query(F.func(is_stale))
+async def stale(c: CallbackQuery):
+    try:
+        await c.message.edit_reply_markup(reply_markup=EMPTY_KB)
+    except TelegramBadRequest:
+        pass
+    await c.answer("Это меню устарело. Откройте актуальное: /start", show_alert=True)
 
 
 @r.callback_query(F.data == "menu")
@@ -180,13 +296,20 @@ async def menu(c: CallbackQuery, state: FSMContext):
     await c.answer()
 
 
+@r.callback_query(F.data == "noop")
+async def noop(c: CallbackQuery):
+    await c.answer()
+
+
 # ---------- настройки ----------
 async def show_settings():
     await show("<b>Настройки</b>", kb(
         [(f"🔔 Уведомления: {onoff(S['notify'])}", "t_notify")],
         [(f"🤖 Автоответ: {onoff(S['auto'])}", "t_auto")],
         [(f"🟢 Вечный онлайн: {onoff(S['online'])}", "t_online")],
+        [(f"💬 Писать покупателю про заказ: {onoff(S['notify_buyer'])}", "t_buyer")],
         [("✏️ Текст автоответа", "auto_text")],
+        [("🔧 Диагностика", "diag")],
         back_row()))
 
 
@@ -196,9 +319,10 @@ async def settings(c: CallbackQuery):
     await c.answer()
 
 
-@r.callback_query(F.data.in_({"t_notify", "t_auto", "t_online"}))
+@r.callback_query(F.data.in_({"t_notify", "t_auto", "t_online", "t_buyer"}))
 async def toggles(c: CallbackQuery):
-    key = {"t_notify": "notify", "t_auto": "auto", "t_online": "online"}[c.data]
+    key = {"t_notify": "notify", "t_auto": "auto", "t_online": "online",
+           "t_buyer": "notify_buyer"}[c.data]
     S[key] = not S[key]
     save()
     await show_settings()
@@ -226,18 +350,25 @@ async def auto_text_save(m: Message, state: FSMContext):
     await show_settings()
 
 
+@r.callback_query(F.data == "diag")
+async def diag(c: CallbackQuery):
+    d = LAST["dump"] or "Событий ещё не было. Напишите в чат Playerok тестовое сообщение."
+    await show(f"<b>Последнее событие Playerok</b>\n<pre>{e(clean(d))[:3300]}</pre>",
+               kb([("🔄 Обновить", "diag")], back_row("settings")))
+    await c.answer()
+
+
 # ---------- остановка ----------
 @r.callback_query(F.data == "stop")
 async def stop_ask(c: CallbackQuery):
-    await show("⏹ <b>Остановить бота?</b>\n\nУведомления, автоответ и онлайн перестанут работать.",
-               kb([("✅ Да, остановить", "stop_yes"), ("✖️ Нет", "menu")]))
+    await show("⏹ <b>Остановить бота?</b>\n\nУведомления, автоответ, автозаказы и онлайн "
+               "перестанут работать.", kb([("✅ Да, остановить", "stop_yes"), ("✖️ Нет", "menu")]))
     await c.answer()
 
 
 @r.callback_query(F.data == "stop_yes")
 async def stop_yes(c: CallbackQuery):
-    await show("⏹ Бот остановлен. Чтобы запустить снова, стартуйте его на хосте.",
-               InlineKeyboardMarkup(inline_keyboard=[]))
+    await show("⏹ Бот остановлен. Чтобы запустить снова, стартуйте его на хосте.", EMPTY_KB)
     await c.answer()
     save()
     await bot.session.close()
@@ -250,8 +381,8 @@ async def balance(c: CallbackQuery):
     await c.answer()
     try:
         d = await smm(action="balance")
-        text = err_of(d) and f"Ошибка: {e(err_of(d))}" or \
-            f"<b>Баланс накрутки</b>\n\n{e(d.get('balance'))} {e(d.get('currency'))}"
+        text = (f"Ошибка: {e(err_of(d))}" if err_of(d) else
+                f"<b>Баланс накрутки</b>\n\n{e(d.get('balance'))} {e(d.get('currency'))}")
     except Exception as ex:
         text = f"Не удалось получить баланс:\n<code>{e(clean(ex))}</code>"
     await show(text, kb(back_row()))
@@ -277,17 +408,50 @@ class Reply(StatesGroup):
     text = State()
 
 
-@r.callback_query(F.data == "inbox")
-async def inbox(c: CallbackQuery):
-    if not INBOX:
-        await show("<b>Входящие</b>\n\nПока пусто.", kb(back_row()))
-        return await c.answer()
-    lines, rows = ["<b>Входящие</b>\n"], []
-    for i, (chat_id, who, text) in enumerate(reversed(INBOX), 1):
-        lines.append(f"{i}. <b>{e(who)}</b>: {e(text[:80])}")
-        rows.append([(f"↩️ Ответить {i}", f"r:{chat_id}")])
+INBOX_PER = 5
+
+
+async def show_inbox(page: int):
+    total = db.execute("SELECT COUNT(*) FROM messages WHERE out = 0").fetchone()[0]
+    if not total:
+        return await show("<b>Входящие</b>\n\nПока пусто.", kb(back_row()))
+    last = (total - 1) // INBOX_PER
+    page = max(0, min(page, last))
+    items = db.execute("SELECT * FROM messages WHERE out = 0 ORDER BY id DESC LIMIT ? OFFSET ?",
+                       (INBOX_PER, page * INBOX_PER)).fetchall()
+    lines, rows = [f"<b>Входящие</b> (всего {total})\n"], []
+    for i, m in enumerate(items, 1):
+        lot_s = f" [{e(m['lot'][:30])}]" if m["lot"] else ""
+        lines.append(f"{i}. <b>{e(m['who'])}</b>{lot_s}: {e((m['text'] or '')[:70])}")
+        rows.append([(f"↩️ {i}", f"r:{m['chat']}"), (f"🕘 {i}", f"dl:{m['chat']}")])
+    rows.append(nav(page, last, "ib"))
     rows.append(back_row())
     await show("\n".join(lines), kb(*rows))
+
+
+@r.callback_query(F.data == "inbox")
+async def inbox(c: CallbackQuery):
+    await show_inbox(0)
+    await c.answer()
+
+
+@r.callback_query(F.data.startswith("ib:"))
+async def inbox_page(c: CallbackQuery):
+    await show_inbox(int(c.data[3:]))
+    await c.answer()
+
+
+@r.callback_query(F.data.startswith("dl:"))
+async def dialog(c: CallbackQuery):
+    chat = c.data[3:]
+    msgs = db.execute("SELECT * FROM messages WHERE chat = ? ORDER BY id DESC LIMIT 12",
+                      (chat,)).fetchall()[::-1]
+    lot = last_lot(chat)
+    lines = [f"<b>Диалог</b>" + (f" · {e(lot[:40])}" if lot else "") + "\n"]
+    for m in msgs:
+        who = "➡️ Вы" if m["out"] else f"👤 {e(m['who'])}"
+        lines.append(f"{who}: {e((m['text'] or '')[:200])}")
+    await show("\n".join(lines), kb([("↩️ Ответить", f"r:{chat}")], back_row("inbox")))
     await c.answer()
 
 
@@ -307,6 +471,7 @@ async def reply_send(m: Message, state: FSMContext):
     try:
         OUT.add((chat_id, m.text))
         await pk.chats.send_message(chat_id, text=m.text)
+        log_out(chat_id, m.text)
         await show_main("✅ Ответ отправлен.")
     except Exception as ex:
         await show_main(f"⚠️ Ошибка отправки: <code>{e(clean(ex))}</code>")
@@ -316,6 +481,15 @@ async def reply_send(m: Message, state: FSMContext):
 class Order(StatesGroup):
     search = State()
     link = State()
+    qty = State()
+
+
+class RuleSt(StatesGroup):
+    qty = State()
+    lot = State()
+
+
+class AutoQty(StatesGroup):
     qty = State()
 
 
@@ -340,14 +514,18 @@ def nav(page, last, prefix):
     return row
 
 
-@r.callback_query(F.data == "noop")
-async def noop(c: CallbackQuery):
-    await c.answer()
-
-
 @r.callback_query(F.data == "new")
 async def new_order(c: CallbackQuery, state: FSMContext):
     await state.clear()
+    CACHE["mode"] = "order"
+    await show_cats(0)
+    await c.answer()
+
+
+@r.callback_query(F.data == "rule_new")
+async def rule_new(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    CACHE["mode"] = "rule"
     await show_cats(0)
     await c.answer()
 
@@ -372,8 +550,13 @@ async def show_cats(page: int):
             for i in range(page * PER, min(len(cats), (page + 1) * PER))]
     rows.append(nav(page, last, "cp"))
     rows.append([("🔎 Поиск услуги", "search")])
-    rows.append(back_row())
-    await show("<b>Выберите категорию накрутки</b>", kb(*rows))
+    rows.append(back_row("menu" if CACHE["mode"] == "order" else "rules"))
+    title = "накрутки" if CACHE["mode"] == "order" else "для правила автозаказа"
+    await show(f"<b>Выберите категорию {title}</b>", kb(*rows))
+
+
+def list_back():
+    return "new" if CACHE["mode"] == "order" else "rule_new"
 
 
 @r.callback_query(F.data.startswith("ct:"))
@@ -381,7 +564,7 @@ async def pick_cat(c: CallbackQuery):
     name = CACHE["cats"][int(c.data[3:])]
     ids = [sid for sid, s in CACHE["svc"].items()
            if (s.get("category") or "Без категории") == name]
-    CACHE["list"] = {"ids": ids, "title": name, "back": f"cp:0", "page": 0}
+    CACHE["list"] = {"ids": ids, "title": name, "back": "cp:0", "page": 0}
     await show_services(0)
     await c.answer()
 
@@ -410,8 +593,8 @@ async def show_services(page: int):
 @r.callback_query(F.data == "search")
 async def search_ask(c: CallbackQuery, state: FSMContext):
     await state.set_state(Order.search)
-    await show("🔎 Введите слово для поиска (например: <i>просмотры</i>, <i>instagram</i>).",
-               kb(back_row("new", "✖️ Отмена")))
+    await show("🔎 Введите слово для поиска (например: <i>подписчики</i>, <i>instagram</i>).",
+               kb(back_row(list_back(), "✖️ Отмена")))
     await c.answer()
 
 
@@ -428,8 +611,8 @@ async def search_do(m: Message, state: FSMContext):
            if q in s["name"].lower() or q in (s.get("category") or "").lower()][:80]
     if not ids:
         return await show(f"По запросу «{e(q)}» ничего не найдено.",
-                          kb([("🔎 Искать снова", "search")], back_row("new")))
-    CACHE["list"] = {"ids": ids, "title": f"Поиск: {q}", "back": "new", "page": 0}
+                          kb([("🔎 Искать снова", "search")], back_row(list_back())))
+    CACHE["list"] = {"ids": ids, "title": f"Поиск: {q}", "back": list_back(), "page": 0}
     await show_services(0)
 
 
@@ -444,24 +627,15 @@ async def service_info(c: CallbackQuery):
             f"Цена за 1000: {e(s['rate'])}\nМин: {e(s['min'])}  Макс: {e(s['max'])}\n"
             f"Рефилл: {'да' if s.get('refill') else 'нет'}  "
             f"Отмена: {'да' if s.get('cancel') else 'нет'}")
-    await show(text, kb([("➡️ Заказать", f"go:{sid}")],
-                        back_row(f"lp:{CACHE['list']['page']}")))
+    action = ([("✅ Выбрать для правила", f"rs:{sid}")] if CACHE["mode"] == "rule"
+              else [("➡️ Заказать", f"go:{sid}")])
+    await show(text, kb(action, back_row(f"lp:{CACHE['list']['page']}")))
     await c.answer()
 
 
-# ---------- накрутка: ссылка, количество, подтверждение ----------
-@r.callback_query(F.data.startswith("go:"))
-async def order_link_ask(c: CallbackQuery, state: FSMContext):
-    sid = int(c.data[3:])
-    await state.set_state(Order.link)
-    await state.update_data(sid=sid)
-    await show("🔗 Отправьте ссылку на объект накрутки (пост, видео, профиль).",
-               kb(back_row(f"sv:{sid}", "✖️ Отмена")))
-    await c.answer()
-
-
-def qty_text(s, note=""):
-    t = (f"🔢 <b>Сколько нужно?</b>\n\n{e(s['name'])}\n"
+# ---------- количество ----------
+def qty_text(s, note="", what="Сколько нужно?"):
+    t = (f"🔢 <b>{what}</b>\n\n{e(s['name'])}\n"
          f"Допустимо: от {s['min']} до {s['max']}\nНапишите число или выберите кнопкой.")
     return t + (f"\n\n⚠️ {note}" if note else "")
 
@@ -473,6 +647,35 @@ def qty_kb(s, sid):
     rows = [btns[i:i + 4] for i in range(0, len(btns), 4)]
     rows.append(back_row(f"sv:{sid}", "✖️ Отмена"))
     return kb(*rows)
+
+
+def parse_qty(s, text):
+    """Возвращает (число, None) или (None, текст ошибки)."""
+    try:
+        n = int(text.replace(" ", ""))
+    except ValueError:
+        return None, "Нужно целое число."
+    if not int(s["min"]) <= n <= int(s["max"]):
+        return None, f"Вне диапазона {s['min']}–{s['max']}."
+    return n, None
+
+
+# ---------- ручной заказ: ссылка, количество, подтверждение ----------
+@r.callback_query(F.data.startswith("go:"))
+async def order_link_ask(c: CallbackQuery, state: FSMContext):
+    sid = int(c.data[3:])
+    d = await state.get_data()
+    if d.get("pre_link"):      # ссылка уже поймана из чата, просим только количество
+        s = CACHE["svc"][sid]
+        await state.update_data(sid=sid, link=d["pre_link"])
+        await state.set_state(Order.qty)
+        await show(qty_text(s), qty_kb(s, sid))
+        return await c.answer()
+    await state.set_state(Order.link)
+    await state.update_data(sid=sid)
+    await show("🔗 Отправьте ссылку на объект накрутки (пост, видео, профиль).",
+               kb(back_row(f"sv:{sid}", "✖️ Отмена")))
+    await c.answer()
 
 
 @r.message(Order.link, F.text)
@@ -491,12 +694,9 @@ async def order_qty_text(m: Message, state: FSMContext):
     await del_msg(m)
     sid = (await state.get_data())["sid"]
     s = CACHE["svc"][sid]
-    try:
-        n = int(m.text.replace(" ", ""))
-    except ValueError:
-        return await show(qty_text(s, "Нужно целое число."), qty_kb(s, sid))
-    if not int(s["min"]) <= n <= int(s["max"]):
-        return await show(qty_text(s, f"Вне диапазона {s['min']}–{s['max']}."), qty_kb(s, sid))
+    n, note = parse_qty(s, m.text)
+    if note:
+        return await show(qty_text(s, note), qty_kb(s, sid))
     await state.update_data(qty=n)
     await show_confirm(state)
 
@@ -527,6 +727,14 @@ async def change_qty(c: CallbackQuery, state: FSMContext):
     await c.answer()
 
 
+def add_order(res, s, link, qty, chat, sid):
+    db.execute("INSERT OR REPLACE INTO orders(id, name, link, qty, refill, cancel, t, chat, sid) "
+               "VALUES(?,?,?,?,?,?,?,?,?)",
+               (int(res["order"]), s["name"], link, qty, int(bool(s.get("refill"))),
+                int(bool(s.get("cancel"))), int(time.time()), chat, sid))
+    db.commit()
+
+
 @r.callback_query(F.data == "create")
 async def create_order(c: CallbackQuery, state: FSMContext):
     d = await state.get_data()
@@ -543,10 +751,9 @@ async def create_order(c: CallbackQuery, state: FSMContext):
     if err_of(res) or not isinstance(res, dict) or "order" not in res:
         return await show(f"⚠️ Заказ не создан:\n<code>{e(clean(err_of(res) or res))}</code>",
                           kb(back_row()))
-    ORDERS.append({"id": res["order"], "name": s["name"], "link": d["link"], "qty": d["qty"],
-                   "refill": bool(s.get("refill")), "cancel": bool(s.get("cancel")),
-                   "t": int(time.time())})
-    save()
+    add_order(res, s, d["link"], d["qty"], d.get("pre_chat"), d["sid"])
+    if d.get("pre_chat"):
+        await notify_buyer(d["pre_chat"])
     await show(f"✅ <b>Заказ #{res['order']} создан</b>\n\n{e(s['name'])}\nКоличество: {d['qty']}",
                kb([("📊 Статус", f"o:{res['order']}")],
                   [("🛒 Ещё накрутка", "new"), ("⬅️ Меню", "menu")]))
@@ -555,24 +762,21 @@ async def create_order(c: CallbackQuery, state: FSMContext):
 # ---------- заказы ----------
 @r.callback_query(F.data == "orders")
 async def orders(c: CallbackQuery):
-    if not ORDERS:
+    last_orders = recent_orders(10)
+    if not last_orders:
         await show("<b>Заказы</b>\n\nПока нет заказов.", kb(back_row()))
         return await c.answer()
     rows = [[(f"#{o['id']} · {o['name'][:22]} · {o['qty']}", f"o:{o['id']}")]
-            for o in reversed(ORDERS[-10:])]
+            for o in last_orders]
     rows.append(back_row())
     await show("<b>Последние заказы</b>", kb(*rows))
     await c.answer()
 
 
-def find_order(oid):
-    return next((o for o in ORDERS if str(o["id"]) == str(oid)), None)
-
-
 @r.callback_query(F.data.startswith("o:"))
 async def order_detail(c: CallbackQuery):
     oid = c.data[2:]
-    o = find_order(oid)
+    o = get_order(oid)
     if not o:
         await c.answer("Заказ не найден", show_alert=True)
         return
@@ -633,7 +837,320 @@ async def order_cancel(c: CallbackQuery):
     await order_detail(c)
 
 
-# ---------- чистим случайные сообщения ----------
+# ---------- автозаказы: правила ----------
+def lot_label(lot):
+    return "все лоты" if lot == "*" else lot
+
+
+async def show_rules():
+    mode = "создавать сразу" if S["auto_mode"] == "auto" else "с подтверждением"
+    text = (f"<b>Автозаказы</b>\n\nАвтозаказ: {onoff(S['auto_order'])}\nРежим: {mode}\n\n"
+            f"Когда покупатель присылает ссылку, бот находит правило по названию лота "
+            f"и создаёт заказ с фиксированным количеством.")
+    rows = []
+    for ru in S["rules"]:
+        icon = "✅" if ru["on"] else "⏸"
+        rows.append([(f"{icon} {lot_label(ru['lot'])[:16]} → {ru['name'][:14]} ×{ru['qty']}",
+                      f"ru:{ru['id']}")])
+    rows.append([("➕ Добавить правило", "rule_new")])
+    rows.append([(f"🤖 Автозаказ: {onoff(S['auto_order'])}", "t_aorder")])
+    rows.append([(f"⚙️ Режим: {mode}", "t_amode")])
+    rows.append(back_row())
+    await show(text, kb(*rows))
+
+
+@r.callback_query(F.data == "rules")
+async def rules(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show_rules()
+    await c.answer()
+
+
+@r.callback_query(F.data == "t_aorder")
+async def t_aorder(c: CallbackQuery):
+    S["auto_order"] = not S["auto_order"]
+    save()
+    await show_rules()
+    await c.answer()
+
+
+@r.callback_query(F.data == "t_amode")
+async def t_amode(c: CallbackQuery):
+    S["auto_mode"] = "confirm" if S["auto_mode"] == "auto" else "auto"
+    save()
+    await show_rules()
+    await c.answer()
+
+
+def get_rule(rid):
+    return next((x for x in S["rules"] if str(x["id"]) == str(rid)), None)
+
+
+@r.callback_query(F.data.startswith("ru:"))
+async def rule_detail(c: CallbackQuery):
+    ru = get_rule(c.data[3:])
+    if not ru:
+        await c.answer("Правило не найдено", show_alert=True)
+        return
+    text = (f"<b>Правило #{ru['id']}</b>\n\nЛот: {e(lot_label(ru['lot']))}\n"
+            f"Услуга: {e(ru['name'])}\nКоличество: {ru['qty']}\n"
+            f"Состояние: {onoff(ru['on'])}")
+    await show(text, kb([("⏯ Вкл/выкл", f"rt:{ru['id']}"), ("🗑 Удалить", f"rd:{ru['id']}")],
+                        back_row("rules")))
+    await c.answer()
+
+
+@r.callback_query(F.data.startswith("rt:"))
+async def rule_toggle(c: CallbackQuery):
+    ru = get_rule(c.data[3:])
+    if ru:
+        ru["on"] = not ru["on"]
+        db.execute("UPDATE rules SET active = ? WHERE id = ?", (int(ru["on"]), ru["id"]))
+        db.commit()
+    await show_rules()
+    await c.answer()
+
+
+@r.callback_query(F.data.startswith("rd:"))
+async def rule_delete(c: CallbackQuery):
+    S["rules"] = [x for x in S["rules"] if str(x["id"]) != c.data[3:]]
+    db.execute("DELETE FROM rules WHERE id = ?", (c.data[3:],))
+    db.commit()
+    await show_rules()
+    await c.answer("Удалено")
+
+
+@r.callback_query(F.data.startswith("rs:"))
+async def rule_service(c: CallbackQuery, state: FSMContext):
+    sid = int(c.data[3:])
+    s = CACHE["svc"][sid]
+    await state.set_state(RuleSt.qty)
+    await state.update_data(sid=sid)
+    await show(qty_text(s, what="Какое количество ставить в заказ?"), qty_kb(s, sid))
+    await c.answer()
+
+
+async def rule_ask_lot(state: FSMContext, n: int):
+    await state.update_data(qty=n)
+    await state.set_state(RuleSt.lot)
+    await show("📦 Напишите название лота (или его часть), для которого действует правило. "
+               "Регистр не важен.\nНапример: <i>подписчики</i>.",
+               kb([("🌐 Для всех лотов", "lot_all")], back_row("rules", "✖️ Отмена")))
+
+
+@r.message(RuleSt.qty, F.text)
+async def rule_qty_text(m: Message, state: FSMContext):
+    await del_msg(m)
+    sid = (await state.get_data())["sid"]
+    s = CACHE["svc"][sid]
+    n, note = parse_qty(s, m.text)
+    if note:
+        return await show(qty_text(s, note, "Какое количество ставить в заказ?"), qty_kb(s, sid))
+    await rule_ask_lot(state, n)
+
+
+@r.callback_query(RuleSt.qty, F.data.startswith("q:"))
+async def rule_qty_btn(c: CallbackQuery, state: FSMContext):
+    await rule_ask_lot(state, int(c.data[2:]))
+    await c.answer()
+
+
+async def save_rule(state: FSMContext, lot: str):
+    d = await state.get_data()
+    s = CACHE["svc"][d["sid"]]
+    cur = db.execute("INSERT INTO rules(lot, sid, qty, name, active) VALUES(?,?,?,?,1)",
+                     (lot, d["sid"], d["qty"], s["name"]))
+    db.commit()
+    S["rules"].append({"id": cur.lastrowid, "lot": lot, "sid": d["sid"], "qty": d["qty"],
+                       "name": s["name"], "on": True})
+    await state.clear()
+    await show_rules()
+
+
+@r.message(RuleSt.lot, F.text)
+async def rule_lot_text(m: Message, state: FSMContext):
+    await del_msg(m)
+    await save_rule(state, m.text.strip())
+
+
+@r.callback_query(RuleSt.lot, F.data == "lot_all")
+async def rule_lot_all(c: CallbackQuery, state: FSMContext):
+    await save_rule(state, "*")
+    await c.answer()
+
+
+# ---------- автозаказ по ссылке из чата ----------
+def match_rule(lot):
+    best = None
+    for ru in S["rules"]:
+        if not ru["on"]:
+            continue
+        if ru["lot"] == "*":
+            best = best or ru            # общее правило - запасной вариант
+        elif lot and ru["lot"].lower() in lot.lower():
+            return ru                    # правило под конкретный лот важнее
+    return best
+
+
+def find_link(text: str):
+    m = URL_RE.search(text or "")
+    return m.group(0).rstrip(".,;:!?)»") if m else None
+
+
+def new_token() -> str:
+    return str(int(time.time() * 1000))[-9:]
+
+
+async def notify_buyer(chat_id):
+    if not S["notify_buyer"] or not chat_id:
+        return
+    msg = "✅ Ссылку получил, заказ принят в работу."
+    OUT.add((str(chat_id), msg))
+    try:
+        await pk.chats.send_message(str(chat_id), text=msg)
+        log_out(chat_id, msg)
+    except Exception:
+        logging.exception("notify buyer failed")
+
+
+async def execute_pending(tok: str) -> str:
+    p = PENDING.get(tok)
+    if not p:
+        return "⚠️ Заявка устарела."
+    try:
+        await load_services()
+    except Exception as ex:
+        return f"⚠️ Не удалось загрузить услуги: {e(clean(ex))}"
+    s = CACHE["svc"].get(p["sid"])
+    if not s:
+        return "⚠️ Услуга из правила не найдена (возможно, удалена у поставщика)."
+    if not int(s["min"]) <= p["qty"] <= int(s["max"]):
+        return f"⚠️ Количество {p['qty']} вне диапазона {s['min']}–{s['max']}."
+    try:
+        res = await smm(action="add", service=p["sid"], link=p["link"], quantity=p["qty"])
+    except Exception as ex:
+        return f"⚠️ Ошибка запроса: {e(clean(ex))}"
+    if err_of(res) or not isinstance(res, dict) or "order" not in res:
+        return f"⚠️ Заказ не создан: {e(clean(err_of(res) or res))}"
+    PENDING.pop(tok, None)
+    add_order(res, s, p["link"], p["qty"], p["chat"], p["sid"])
+    await notify_buyer(p["chat"])
+    return (f"✅ <b>Заказ #{res['order']} создан</b>\n{e(s['name'])} ×{p['qty']}\n"
+            f"🔗 {e(p['link'])}")
+
+
+def retry_kb(tok):
+    return kb([("🔢 Своё количество", f"aq:{tok}"), ("✖️ Пропустить", f"ax:{tok}")])
+
+
+async def process_link(chat_id: str, who: str, lot, link: str):
+    if order_exists(chat_id, link):
+        return                                     # на эту ссылку уже делали заказ
+    rule = match_rule(lot) if S["auto_order"] else None
+    tok = new_token()
+    head = f"🔗 Ссылка от <b>{e(who)}</b>\n{e(link)}\n📦 Лот: {e(lot or 'не определён')}"
+    if not rule:
+        PENDING[tok] = {"chat": chat_id, "link": link, "who": who, "lot": lot}
+        why = "Правило для лота не найдено." if S["auto_order"] else "Автозаказ выключен."
+        await bot.send_message(OWNER_ID, f"{head}\n\n{why}",
+                               reply_markup=kb([("🛒 Создать заказ вручную", f"mk:{tok}")]))
+        return
+    PENDING[tok] = {"chat": chat_id, "link": link, "who": who, "lot": lot,
+                    "sid": rule["sid"], "qty": rule["qty"]}
+    if S["auto_mode"] == "auto":
+        res = await execute_pending(tok)
+        await bot.send_message(OWNER_ID, f"{head}\n\n{res}",
+                               reply_markup=retry_kb(tok) if tok in PENDING else None)
+        return
+    cost = ""
+    try:
+        await load_services()
+        s = CACHE["svc"][rule["sid"]]
+        cost = f"\nПримерная стоимость: {float(s['rate']) * rule['qty'] / 1000:.4f}"
+    except Exception:
+        pass
+    await bot.send_message(
+        OWNER_ID, f"{head}\n\nПравило: {e(rule['name'])} ×{rule['qty']}{cost}",
+        reply_markup=kb([("✅ Создать", f"ac:{tok}")],
+                        [("🔢 Своё количество", f"aq:{tok}"), ("✖️ Пропустить", f"ax:{tok}")]))
+
+
+@r.callback_query(F.data.startswith("ac:"))
+async def auto_confirm(c: CallbackQuery):
+    tok = c.data[3:]
+    await c.answer("Создаю…")
+    res = await execute_pending(tok)
+    try:
+        await c.message.edit_text(res, reply_markup=retry_kb(tok) if tok in PENDING else None)
+    except TelegramBadRequest:
+        pass
+
+
+@r.callback_query(F.data.startswith("ax:"))
+async def auto_skip(c: CallbackQuery, state: FSMContext):
+    PENDING.pop(c.data[3:], None)
+    await state.clear()
+    await c.answer("Пропущено")
+    try:
+        await c.message.edit_text("⏭ Заявка пропущена.", reply_markup=None)
+    except TelegramBadRequest:
+        pass
+
+
+@r.callback_query(F.data.startswith("aq:"))
+async def auto_qty_ask(c: CallbackQuery, state: FSMContext):
+    tok = c.data[3:]
+    p = PENDING.get(tok)
+    if not p or "sid" not in p:
+        await c.answer("Заявка устарела", show_alert=True)
+        return
+    try:
+        await load_services()
+    except Exception as ex:
+        await c.answer(clean(ex)[:150], show_alert=True)
+        return
+    s = CACHE["svc"][p["sid"]]
+    await state.set_state(AutoQty.qty)
+    await state.update_data(tok=tok)
+    await show(qty_text(s, what="Сколько накрутить для этого заказа?"),
+               kb(back_row("menu", "✖️ Отмена")))
+    await c.answer()
+
+
+@r.message(AutoQty.qty, F.text)
+async def auto_qty_text(m: Message, state: FSMContext):
+    await del_msg(m)
+    tok = (await state.get_data()).get("tok")
+    p = PENDING.get(tok)
+    if not p:
+        await state.clear()
+        return await show_main("⚠️ Заявка устарела.")
+    s = CACHE["svc"][p["sid"]]
+    n, note = parse_qty(s, m.text)
+    if note:
+        return await show(qty_text(s, note, "Сколько накрутить для этого заказа?"),
+                          kb(back_row("menu", "✖️ Отмена")))
+    p["qty"] = n
+    await state.clear()
+    res = await execute_pending(tok)
+    await bot.send_message(OWNER_ID, res, reply_markup=retry_kb(tok) if tok in PENDING else None)
+    await show_main()
+
+
+@r.callback_query(F.data.startswith("mk:"))
+async def manual_from_link(c: CallbackQuery, state: FSMContext):
+    p = PENDING.pop(c.data[3:], None)
+    if not p:
+        await c.answer("Заявка устарела", show_alert=True)
+        return
+    await state.clear()
+    await state.update_data(pre_link=p["link"], pre_chat=p["chat"])
+    CACHE["mode"] = "order"
+    await show_cats(0)
+    await c.answer()
+
+
+# ---------- прочие сообщения владельца удаляем, чтобы чат был чистым ----------
 @r.message()
 async def stray(m: Message):
     await del_msg(m)
@@ -651,8 +1168,64 @@ def _who(event) -> str:
     return str(getattr(u, "username", None) or "покупатель")
 
 
+def dig(o, path: str):
+    for p in path.split("."):
+        if o is None:
+            return None
+        if p.isdigit() and isinstance(o, (list, tuple)):
+            o = o[int(p)] if len(o) > int(p) else None
+        else:
+            o = getattr(o, p, None)
+    return o
+
+
+LOT_PATHS = ["deal.item.name", "deal.item.title", "item.name", "item.title",
+             "chat.deal.item.name", "chat.item.name", "message.deal.item.name",
+             "message.item.name", "chat.last_deal.item.name", "chat.deals.0.item.name",
+             "deal.name", "deal.title", "chat.deal.name"]
+
+
+def find_lot(event):
+    """Лучшая попытка достать название лота. Что именно есть в событии, видно в «Диагностике»."""
+    for path in LOT_PATHS:
+        try:
+            v = dig(event, path)
+        except Exception:
+            v = None
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return None
+
+
+def dump(o, d=0):
+    if o is None or isinstance(o, (str, int, float, bool)):
+        return repr(o)[:80]
+    if d >= 3:
+        return f"<{type(o).__name__}>"
+    pad = "  " * (d + 1)
+    if isinstance(o, (list, tuple)):
+        return f"[{len(o)}]" + "".join(f"\n{pad}- {dump(x, d + 1)}" for x in list(o)[:3])
+    if isinstance(o, dict):
+        items = list(o.items())[:20]
+    else:
+        try:
+            items = list(vars(o).items())
+        except TypeError:
+            items = []
+    out = [f"<{type(o).__name__}>"]
+    for k, v in items[:25]:
+        if str(k).startswith("_") or k == "client" or callable(v):
+            continue
+        out.append(f"{pad}{k}: {dump(v, d + 1)}")
+    return "\n".join(out)
+
+
 @pk.on_message()
 async def on_pk_message(event):
+    try:
+        LAST["dump"] = dump(event)
+    except Exception:
+        pass
     chat_id = str(event.chat.id)
     text = _text(event)
     if not text:
@@ -661,25 +1234,39 @@ async def on_pk_message(event):
         OUT.discard((chat_id, text))
         return
     who = _who(event)
-    INBOX.append((chat_id, who, text))
+    if ME["name"] and who.lower() == ME["name"].lower():
+        return                                   # сообщение от нас самих
+    lot = find_lot(event) or last_lot(chat_id)
+    link = find_link(text)
+    log_message(chat_id, who, lot, text, link)
+
     if S["notify"]:
-        await bot.send_message(OWNER_ID, f"💬 <b>{e(who)}</b>\n{e(text)}",
+        lot_line = f"\n📦 Лот: <b>{e(lot)}</b>" if lot else ""
+        await bot.send_message(OWNER_ID, f"💬 <b>{e(who)}</b>{lot_line}\n\n{e(text)}",
                                reply_markup=kb([("↩️ Ответить", f"r:{chat_id}")]))
     if S["auto"] and time.time() - LAST_AUTO.get(chat_id, 0) > AUTO_COOLDOWN:
         LAST_AUTO[chat_id] = time.time()
         OUT.add((chat_id, S["auto_text"]))
         try:
             await pk.chats.send_message(chat_id, text=S["auto_text"])
+            log_out(chat_id, S["auto_text"])
         except Exception:
             logging.exception("autoreply failed")
+
+    if link:
+        try:
+            await process_link(chat_id, who, lot, link)
+        except Exception:
+            logging.exception("process_link failed")
 
 
 async def online_loop():
     """Вечный онлайн: регулярные запросы от имени аккаунта, пока включено в настройках."""
     while True:
-        if S["online"]:
+        if S["online"] or not ME["name"]:
             try:
-                await pk.account.me()
+                me = await pk.account.me()
+                ME["name"] = getattr(me, "username", None) or ME["name"]
             except Exception as ex:
                 logging.warning("online ping failed: %s", clean(ex))
         await asyncio.sleep(60)
@@ -687,6 +1274,7 @@ async def online_loop():
 
 async def main():
     global bot
+    db_init()
     load()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
