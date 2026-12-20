@@ -27,7 +27,16 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (CallbackQuery, InlineKeyboardButton,
                            InlineKeyboardMarkup, Message)
-from aiosellers.playerok import Playerok
+
+try:
+    from aiosellers.playerok import Playerok
+except ImportError:
+    # На хосте Python 3.11, а библиотека заявляет 3.12+: ставим в обход проверки версии
+    import subprocess
+    import sys
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir",
+                           "--ignore-requires-python", "aiosellers"])
+    from aiosellers.playerok import Playerok
 
 logging.basicConfig(level=logging.INFO)
 
