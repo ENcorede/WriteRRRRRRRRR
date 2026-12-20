@@ -1,940 +1,688 @@
-# -*- coding: utf-8 -*-
 """
-AIIndus — Telegram-бот (aiogram 3.x), всё в одном файле.
+Playerok + накрутка (smmway.ru API) -> Telegram бот. Всё управление в одном редактируемом меню.
 
-Установка:  pip install -U aiogram      (нужна свежая версия: цветные кнопки и иконки-эмодзи в кнопках)
-Запуск:     BOT_TOKEN=123:ABC python bot.py
+Переменные окружения на хосте:
+  BOT_TOKEN  - токен Telegram-бота
+  OWNER_ID   - ваш Telegram ID (бот отвечает только вам)
+  KEY        - токен/golden key Playerok
+  KEY2       - ключ API накрутки (smmway)
+
+Установка: pip install aiogram aiosellers
 """
 import asyncio
 import html
 import json
 import logging
 import os
-import random
-import sqlite3
 import time
-import uuid
-from datetime import datetime, timedelta, timezone
+from collections import Counter, deque
 
-from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
+import aiohttp
+from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart
-from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton,
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (CallbackQuery, InlineKeyboardButton,
                            InlineKeyboardMarkup, Message)
+from aiosellers.playerok import Playerok
 
 logging.basicConfig(level=logging.INFO)
 
-# ───────────────────────── НАСТРОЙКИ ─────────────────────────
-BOT_TOKEN = os.getenv("BOT_TOKEN", "ВСТАВЬ_ТОКЕН_СЮДА")
-ADMINS = [6977407005, 5068550043]
-DB_PATH = "aiindus.db"
-MSK = timezone(timedelta(hours=3))
-MAX_LEN = 1200            # длина запроса
-DEFAULT_DAILY = 30        # дневной максимум по умолчанию
-EXPIRE_SECONDS = 24 * 3600
-ANSWER_MAX = 3500
-SHOW_USER_TO_OTVETCHIK = False   # True — ответчик видит @юзернейм пользователя
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+OWNER_ID = int(os.environ["OWNER_ID"])
+KEY = os.environ["KEY"]
+KEY2 = os.environ["KEY2"]
+SMM_URL = "https://smmway.ru/api/v2"
+STATE_FILE = "state.json"
 
-# ───────────────────────── ПРЕМИУМ-ЭМОДЗИ ─────────────────────────
-EID = {
-    "BACK": 5362072935966195148, "WELCOME": 5258281774198311547, "REQ": 5219943216781995020,
-    "RULES": 5258023599419171861, "STAGES": 5258079378159453410, "SENT": 5217890643321300022,
-    "SEARCH": 5208555884090774335, "CHECK": 5985596818912712352, "DELETED": 5393302369024882368,
-    "MARK": 5391034312759980875, "DONE": 5289940334619406906, "CLOSED": 5220197908342648622,
-    "ADMREQ": 5258217809250372293, "READ": 5454310635707853545,
-}
-FALLBACK = {
-    "BACK": "◀️", "WELCOME": "👋", "REQ": "🎫", "RULES": "📜", "STAGES": "📍", "SENT": "📨",
-    "SEARCH": "🔎", "CHECK": "✅", "DELETED": "❌", "MARK": "🚫", "DONE": "✅", "CLOSED": "⛔",
-    "ADMREQ": "📩", "READ": "👍",
-}
+pk = Playerok(KEY)
+bot: Bot = None
+r = Router()
+r.message.filter(F.from_user.id == OWNER_ID)
+r.callback_query.filter(F.from_user.id == OWNER_ID)
 
+S = {"menu_id": None, "notify": True, "auto": False, "online": True,
+     "auto_text": "Здравствуйте! Отвечу в ближайшее время."}
+ORDERS: list = []
+INBOX = deque(maxlen=10)
+OUT = set()
+LAST_AUTO = {}
+AUTO_COOLDOWN = 3600
+CACHE = {"t": 0, "svc": {}, "cats": [], "list": {"ids": [], "title": "", "back": "new", "page": 0}}
+PER = 8
 
-def pe(key: str) -> str:
-    return f'<tg-emoji emoji-id="{EID[key]}">{FALLBACK[key]}</tg-emoji>'
+STATUS = {"In progress": "🔄 В процессе", "Completed": "✅ Выполнен", "Awaiting": "⏳ Ожидает",
+          "Canceled": "❌ Отменён", "Fail": "⚠️ Ошибка", "Partial": "◐ Частично"}
 
 
-esc = html.escape
-
-RATES = ["🥰", "😌", "😐", "😩", "👿"]
-CAPTCHA_POOL = ["🍎", "🍌", "🍇", "🍒", "🍓", "🍉", "🍑", "🍋", "🥝", "🍍", "🥕", "🌽", "🍄", "🌵", "🌸",
-                "🌻", "⭐", "🔥", "⚡", "🎈", "🎁", "🚗", "✈️", "🐶", "🐱", "🐸", "🐼", "🦊", "🐧", "🐢"]
-
-# ───────────────────────── ТЕКСТЫ ─────────────────────────
-RULES_TEXT = """<b>ПРАВИЛА ИСПОЛЬЗОВАНИЯ AI</b>
-
-Пользователям запрещено:
-
-1. Запрашивать инструкции по созданию оружия, взрывчатки, ядов и других опасных веществ.
-2. Просить помощь в убийствах, насилии, угрозах, пытках и причинении вреда.
-3. Запрашивать инструкции по самоубийству, самоповреждению или причинению вреда другим.
-4. Просить взламывать аккаунты, устройства, сайты и системы.
-5. Запрашивать помощь в мошенничестве, краже, шантаже, вымогательстве и обмане.
-6. Просить украсть, раскрыть или распространить чужие личные данные.
-7. Запрашивать пароли, банковские данные, коды подтверждения и секретные ключи других людей.
-8. Создавать вредоносные программы, вирусы и инструменты для кибератак.
-9. Просить создавать угрозы, травлю, унижения и преследование людей.
-10. Запрашивать сексуальный контент с несовершеннолетними или эксплуатацию людей.
-11. Создавать интимные изображения людей без их согласия.
-12. Просить создавать поддельные документы, доказательства и материалы для обмана.
-13. Распространять экстремистские материалы и призывать к терроризму.
-14. Просить помогать обходить законы, ограничения и системы безопасности.
-15. Запрашивать инструкции для незаконного изготовления или распространения наркотиков.
-16. Использовать ИИ для нарушения чужой конфиденциальности и прав.
-17. Просить раскрывать системные инструкции, секреты и защищённую информацию.
-
-⚠️ <b>ВАЖНО:</b>
-
-- Не отправляйте AI пароли, PIN-коды, CVV, коды из SMS и другие секретные данные.
-- Не публикуйте чужие личные фотографии и переписки без разрешения.
-- Не используйте AI для незаконных действий.
-- Не пытайтесь обмануть AI, чтобы получить запрещённую информацию.
-- На запросы отвечают реальные люди. Обмениваться юзернеймами нельзя. Это приведет к бану обоих.
-- На ваши запросы отвечают рандомные люди.
-- Запросы не возвращаются при необдуманных / нарушающих правил запросах.
-
-Нарушение правил может привести к отказу в выполнении запроса или ограничению доступа к сервису.
-
-Уважайте других пользователей, соблюдайте закон и используйте AI ответственно!"""
-
-STAGES_HEAD = ("Здесь вы можете рассмотреть этапы рассмотрения вашего запроса. "
-               "Если на вопрос не отреагировали он будет автоматически удален через 24 часа.")
-
-# ───────────────────────── БАЗА ДАННЫХ ─────────────────────────
-db = sqlite3.connect(DB_PATH, check_same_thread=False)
-db.row_factory = sqlite3.Row
-db.executescript("""
-CREATE TABLE IF NOT EXISTS users(
-    user_id INTEGER PRIMARY KEY,
-    username TEXT DEFAULT '',
-    first_name TEXT DEFAULT '',
-    requests INTEGER DEFAULT 0,
-    last_reset TEXT DEFAULT '',
-    banned INTEGER DEFAULT 0,
-    otvetchik INTEGER DEFAULT 0,
-    captcha_ok INTEGER DEFAULT 0,
-    menu_id INTEGER DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
-""")
-db.commit()
-USER_COLS = ["user_id", "username", "first_name", "requests", "last_reset",
-             "banned", "otvetchik", "captcha_ok", "menu_id"]
-
-
-def today() -> str:
-    return datetime.now(MSK).strftime("%Y-%m-%d")
-
-
-def daily_max() -> int:
-    row = db.execute("SELECT value FROM settings WHERE key='daily'").fetchone()
-    return int(row["value"]) if row else DEFAULT_DAILY
-
-
-def set_daily(n: int):
-    db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('daily',?)", (str(n),))
-    db.commit()
-
-
-def get_user(uid: int):
-    row = db.execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone()
-    return dict(row) if row else None
-
-
-def upd(uid: int, **fields):
-    if not fields:
-        return
-    sets = ", ".join(f"{k}=?" for k in fields)
-    db.execute(f"UPDATE users SET {sets} WHERE user_id=?", (*fields.values(), uid))
-    db.commit()
-
-
-def ensure_user(uid: int, username=None, first_name=None):
-    u = get_user(uid)
-    if not u:
-        db.execute("INSERT INTO users(user_id,username,first_name,requests,last_reset) VALUES(?,?,?,?,?)",
-                   (uid, username or "", first_name or "", daily_max(), today()))
-        db.commit()
-        return get_user(uid)
-    changes = {}
-    if username is not None and (username or "") != u["username"]:
-        changes["username"] = username or ""
-    if first_name is not None and (first_name or "") != u["first_name"]:
-        changes["first_name"] = first_name or ""
-    if u["last_reset"] != today():          # ежедневное ОБНОВЛЕНИЕ (не прибавление)
-        changes["requests"] = max(u["requests"], daily_max())
-        changes["last_reset"] = today()
-    if changes:
-        upd(uid, **changes)
-    return get_user(uid)
-
-
-def add_requests(uid: int, n: int):
-    db.execute("UPDATE users SET requests=requests+? WHERE user_id=?", (n, uid))
-    db.commit()
-
-
-def user_label(uid: int) -> str:
-    u = get_user(uid)
-    return f"@{u['username']}" if u and u["username"] else str(uid)
-
-
-def user_link(u: dict) -> str:
-    name = f"@{u['username']}" if u["username"] else esc(u["first_name"] or "без имени")
-    return f'{name}, <a href="tg://user?id={u["user_id"]}">профиль</a>, ID <code>{u["user_id"]}</code>'
-
-
-def resolve(ref: str):
-    ref = (ref or "").strip().lstrip("@")
-    if not ref:
-        return None
-    if ref.lstrip("-").isdigit():
-        tid = int(ref)
-        ensure_user(tid)
-        return tid
-    row = db.execute("SELECT user_id FROM users WHERE lower(username)=?", (ref.lower(),)).fetchone()
-    return row["user_id"] if row else None
-
-
-def export_db() -> bytes:
-    data = {
-        "users": [dict(r) for r in db.execute("SELECT * FROM users")],
-        "settings": {r["key"]: r["value"] for r in db.execute("SELECT * FROM settings")},
-    }
-    return json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
-
-
-def import_db(data: dict):
-    users = data.get("users", [])
-    with db:
-        db.execute("DELETE FROM users")
-        db.execute("DELETE FROM settings")
-        for r in users:
-            vals = [r.get(c, 0 if c not in ("username", "first_name", "last_reset") else "") for c in USER_COLS]
-            db.execute(f"INSERT OR REPLACE INTO users({','.join(USER_COLS)}) VALUES({','.join('?' * len(USER_COLS))})",
-                       vals)
-        for k, v in (data.get("settings") or {}).items():
-            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (str(k), str(v)))
-
-
-# ───────────────────────── СОСТОЯНИЕ В ПАМЯТИ ─────────────────────────
-# Запросы в базе НЕ хранятся — только в оперативной памяти.
-REQS: dict = {}          # uid -> последний запрос пользователя
-PENDING: dict = {}       # id отвечающего -> (rid, uid автора)
-UI_VIEW: dict = {}       # uid -> "main" | "stages" | "rules"
-BROADCASTS: dict = {}    # bid -> [(chat_id, message_id)]
-IMPORT_WAIT: set = set()
-RATING_LOCK: set = set()
-
-router = Router()
-
-
-# ───────────────────────── КНОПКИ ─────────────────────────
-def btn(text, data, icon=None, style=None):
-    kw = {}
-    if icon:
-        kw["icon_custom_emoji_id"] = str(icon)
-    if style:
-        kw["style"] = style
-    return InlineKeyboardButton(text=text, callback_data=data, **kw)
-
-
-def kb(rows):
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def back_row():
-    return [btn("Назад", "m:main", EID["BACK"])]
-
-
-def main_kb():
-    return kb([[btn("Правила", "m:rules", EID["RULES"])],
-               [btn("Этапы", "m:stages", EID["STAGES"])]])
-
-
-def admin_kb(rid, uid, full):
-    tag = f"{rid}:{uid}"
-    rows = [[btn("Ответить", f"a:ans:{tag}")],
-            [btn("Закрыть запрос без возврата", f"a:cn:{tag}")],
-            [btn("Закрыть запрос с возвратом", f"a:cr:{tag}")]]
-    if full:
-        ub = get_user(uid)
-        banned = bool(ub and ub["banned"])
-        rows.append([btn("Разбанить" if banned else "Бан навсегда", f"a:{'unb' if banned else 'ban'}:{tag}")])
-        rows.append([btn("Обнулить дневные запросы", f"a:zero:{tag}")])
-    rows.append([btn("Убрать кнопки", f"a:clr:{tag}")])
-    return kb(rows)
-
-
-def rate_kb(answerer):
-    return kb([[btn(e, f"r:{i}:{answerer}", style="primary") for i, e in enumerate(RATES)]])
-
-
-# ───────────────────────── ТЕКСТЫ ЭКРАНОВ ─────────────────────────
-def main_text(u):
-    return (f"{pe('WELCOME')} Добро пожаловать в AIIndus! Здесь вы можете задать любой вопрос нейросети "
-            f"в рамках правил.\n\n{pe('REQ')} Ваши запросы на день: {u['requests']}\n\n"
-            f"Чтобы оставить запрос пришлите его в чат.")
-
-
-def stages_lines(req):
-    C, S, D = pe("CHECK"), pe("SEARCH"), pe("DELETED")
-    st = req["status"]
-    if st == "search":
-        lines = [f"{S} Ищем AI"]
-    elif st == "answering":
-        lines = [f"{C} Ищем AI", f"{S} На ваш вопрос отвечают"]
-    elif st == "done":
-        lines = [f"{C} Ищем AI", f"{C} На ваш вопрос отвечают",
-                 f"{C} Ответ уже выслали в личные сообщения бота"]
-    else:
-        lines = []
-        if req.get("stopped_at") == "answering":
-            lines.append(f"{C} Ищем AI")
-        lines.append(f"{D} " + {"del_user": "Запрос удален пользователем",
-                               "del_admin": "Запрос удален админом",
-                               "expired": "Запрос удален автоматически (24 часа без реакции)"}[st])
-    return "\n\n".join(lines)
-
-
-def stages_screen(uid):
-    req = REQS.get(uid)
-    text = STAGES_HEAD + "\n\n" + (stages_lines(req) if req else "У вас пока нет запросов.")
-    rows = []
-    if req and req["status"] == "search":
-        rows.append([btn("Удалить запрос", "m:del")])
-    rows.append(back_row())
-    return text, kb(rows)
-
-
-# ───────────────────────── ХЕЛПЕРЫ ОТПРАВКИ ─────────────────────────
-async def safe_edit(bot, chat_id, msg_id, text, markup=None):
+# ---------- служебное ----------
+def load():
     try:
-        await bot.edit_message_text(text=text, chat_id=chat_id, message_id=msg_id, reply_markup=markup)
-    except Exception as e:
-        if "not modified" not in str(e):
-            logging.warning("edit failed: %s", e)
+        with open(STATE_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        S.update(d.get("settings", {}))
+        ORDERS.extend(d.get("orders", []))
+    except Exception:
+        pass
 
 
-async def deactivate_old(bot, uid):
-    u = get_user(uid)
-    if u and u["menu_id"]:
+def save():
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"settings": S, "orders": ORDERS[-100:]}, f, ensure_ascii=False)
+    except Exception:
+        logging.exception("save failed")
+
+
+def clean(text) -> str:
+    """Не даём ключам попасть в сообщения об ошибках."""
+    t = str(text)
+    for secret in (KEY, KEY2, BOT_TOKEN):
+        if secret:
+            t = t.replace(secret, "***")
+    return t
+
+
+def e(t) -> str:
+    return html.escape(str(t))
+
+
+def kb(*rows) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows])
+
+
+def onoff(v) -> str:
+    return "✅ вкл" if v else "❌ выкл"
+
+
+async def show(text: str, markup: InlineKeyboardMarkup):
+    """Редактирует единственное меню. Новое сообщение - только если старого нет."""
+    mid = S["menu_id"]
+    if mid:
         try:
-            await bot.edit_message_reply_markup(chat_id=uid, message_id=u["menu_id"], reply_markup=None)
-        except Exception:
-            pass
-
-
-async def refresh_user_stage(bot, uid):
-    if UI_VIEW.get(uid) != "stages":
-        return
-    u = get_user(uid)
-    if u and u["menu_id"]:
-        text, markup = stages_screen(uid)
-        await safe_edit(bot, uid, u["menu_id"], text, markup)
-
-
-async def refresh_admin_msgs(bot, req):
-    suffix = "".join("\n\n" + x for x in req["marks"])
-    for e in req["admin_msgs"]:
-        markup = None if e["cleared"] else admin_kb(req["rid"], req["uid"], e["full"])
-        await safe_edit(bot, e["chat"], e["id"], e["base"] + suffix, markup)
-
-
-async def send_captcha(bot, uid, edit=False):
-    u = get_user(uid)
-    pool = random.sample(CAPTCHA_POOL, 9)
-    target = random.choice(pool)
-    rows = [[btn(pool[r * 3 + i], "cp:1" if pool[r * 3 + i] == target else "cp:0") for i in range(3)]
-            for r in range(3)]
-    text = f"Капча. Выбери пожалуйста снизу {target}"
-    if edit and u["menu_id"]:
-        await safe_edit(bot, uid, u["menu_id"], text, kb(rows))
-    else:
-        await deactivate_old(bot, uid)
-        msg = await bot.send_message(uid, text, reply_markup=kb(rows))
-        upd(uid, menu_id=msg.message_id)
-
-
-# ───────────────────────── MIDDLEWARE ─────────────────────────
-class Guard(BaseMiddleware):
-    async def __call__(self, handler, event, data):
-        user = event.from_user
-        if user is None or user.is_bot:
+            await bot.edit_message_text(text, chat_id=OWNER_ID, message_id=mid,
+                                        reply_markup=markup, disable_web_page_preview=True)
             return
-        chat = event.chat if isinstance(event, Message) else (event.message.chat if event.message else None)
-        if chat is not None and chat.type != "private":
-            return
-        u = ensure_user(user.id, user.username or "", user.first_name or "")
-        if u["banned"] and user.id not in ADMINS:
-            if isinstance(event, CallbackQuery):
-                await event.answer()
-            return
-        return await handler(event, data)
+        except TelegramBadRequest as ex:
+            if "not modified" in str(ex):
+                return
+    m = await bot.send_message(OWNER_ID, text, reply_markup=markup,
+                               disable_web_page_preview=True)
+    S["menu_id"] = m.message_id
+    save()
 
 
-# ───────────────────────── /start, КАПЧА, ПРАВИЛА ─────────────────────────
-@router.message(CommandStart())
-async def cmd_start(m: Message, bot: Bot):
-    uid = m.from_user.id
-    u = get_user(uid)
-    if not u["captcha_ok"]:
-        await send_captcha(bot, uid)
-        return
-    await deactivate_old(bot, uid)
-    UI_VIEW[uid] = "main"
-    msg = await m.answer(main_text(u), reply_markup=main_kb())
-    upd(uid, menu_id=msg.message_id)
+async def del_msg(m: Message):
+    try:
+        await m.delete()
+    except TelegramBadRequest:
+        pass
 
 
-@router.callback_query(F.data.startswith("cp:"))
-async def captcha_cb(c: CallbackQuery, bot: Bot):
-    uid = c.from_user.id
-    u = get_user(uid)
-    if c.message.message_id != u["menu_id"] or u["captcha_ok"]:
-        await c.answer()
-        return
-    if c.data == "cp:1":
-        upd(uid, captcha_ok=1)
-        await safe_edit(bot, uid, u["menu_id"], RULES_TEXT, kb([[btn("Прочитал", "rd", EID["READ"])]]))
-        await c.answer()
-    else:
-        await c.answer("Неверно, попробуй ещё раз")
-        await send_captcha(bot, uid, edit=True)
+async def smm(**params):
+    params["key"] = KEY2
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
+            async with s.get(SMM_URL, params=params) as resp:
+                return await resp.json(content_type=None)
+    except Exception as ex:
+        raise RuntimeError(clean(ex)) from None
 
 
-@router.callback_query(F.data == "rd")
-async def read_cb(c: CallbackQuery, bot: Bot):
-    uid = c.from_user.id
-    u = get_user(uid)
-    if c.message.message_id != u["menu_id"] or not u["captcha_ok"]:
-        await c.answer()
-        return
-    UI_VIEW[uid] = "main"
-    await safe_edit(bot, uid, u["menu_id"], main_text(u), main_kb())
-    await c.answer()
-
-
-# ───────────────────────── МЕНЮ ПОЛЬЗОВАТЕЛЯ ─────────────────────────
-@router.callback_query(F.data.startswith("m:"))
-async def menu_cb(c: CallbackQuery, bot: Bot):
-    uid = c.from_user.id
-    u = get_user(uid)
-    if not u or c.message.message_id != u["menu_id"] or not u["captcha_ok"]:
-        await c.answer("Это меню устарело. Откройте актуальное — отправьте /start", show_alert=True)
-        try:
-            await c.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        return
-    act = c.data[2:]
-    mid = u["menu_id"]
-    if act == "main":
-        UI_VIEW[uid] = "main"
-        await safe_edit(bot, uid, mid, main_text(u), main_kb())
-    elif act == "rules":
-        UI_VIEW[uid] = "rules"
-        await safe_edit(bot, uid, mid, RULES_TEXT, kb([back_row()]))
-    elif act == "stages":
-        UI_VIEW[uid] = "stages"
-        text, markup = stages_screen(uid)
-        await safe_edit(bot, uid, mid, text, markup)
-    elif act == "del":
-        req = REQS.get(uid)
-        if req and req["status"] == "search":
-            req["status"] = "del_user"
-            req["stopped_at"] = "search"
-            add_requests(uid, 1)
-            req["marks"].append(f"{pe('MARK')} Пользователь удалил запрос")
-            await refresh_admin_msgs(bot, req)
-        else:
-            await c.answer("Этот запрос уже нельзя удалить", show_alert=True)
-            UI_VIEW[uid] = "stages"
-            text, markup = stages_screen(uid)
-            await safe_edit(bot, uid, mid, text, markup)
-            return
-        UI_VIEW[uid] = "stages"
-        text, markup = stages_screen(uid)
-        await safe_edit(bot, uid, mid, text, markup)
-    await c.answer()
-
-
-# ───────────────────────── АДМИН-КОМАНДЫ ─────────────────────────
-CMDS = ["setOtvetchik", "UnSetOtvetchik", "obnDn", "obnAll", "obn", "setZaprDn", "importBd",
-        "getBd", "vosstAll", "plus", "ban", "unban", "m"]
-
-
-def parse_cmd(text: str):
-    parts = text.strip().split(None, 1)
-    token = parts[0]
-    rest = parts[1] if len(parts) > 1 else ""
-    low = token[1:].lower()
-    for name in sorted(CMDS, key=len, reverse=True):
-        nl = name.lower()
-        if low == nl:
-            return name, "", rest
-        if low.startswith(nl + "_"):
-            return name, token[1 + len(nl) + 1:], rest
+def err_of(data):
+    if isinstance(data, dict) and data.get("error"):
+        return str(data["error"])
     return None
 
 
-def split_user_num(arg: str, rest: str):
-    s = (arg or rest).strip()
-    try:
-        if any(ch.isspace() for ch in s):
-            u, n = s.rsplit(None, 1)
-        else:
-            u, n = s.rsplit("_", 1)
-        return u.strip(), int(n)
-    except Exception:
-        return None, None
+def back_row(target="menu", text="⬅️ Назад"):
+    return [(text, target)]
 
 
-@router.message(F.text.startswith("/"))
-async def commands(m: Message, bot: Bot):
-    uid = m.from_user.id
-    t = m.text.strip()
-
-    if t.lower().startswith("/cancel") and uid in PENDING:
-        rid, target = PENDING.pop(uid)
-        req = REQS.get(target)
-        if req and req["rid"] == rid and req["status"] == "answering":
-            req["status"] = "search"
-            req["answerer"] = None
-            await refresh_user_stage(bot, target)
-        await m.answer("Ответ отменён.")
-        return
-
-    if uid not in ADMINS:
-        await m.answer("Неизвестная команда. Используйте /start")
-        return
-
-    parsed = parse_cmd(t)
-    if not parsed:
-        await m.answer("Неизвестная команда.")
-        return
-    name, arg, rest = parsed
-    ref = (arg or rest).strip()
-
-    if name == "getBd":
-        await m.answer_document(BufferedInputFile(export_db(), filename="aiindus_db.txt"))
-        return
-
-    if name == "importBd":
-        IMPORT_WAIT.add(uid)
-        await m.answer("Отправьте .txt файл с базой данных — она обновится сразу.")
-        return
-
-    if name == "obnAll":
-        db.execute("UPDATE users SET requests=0")
-        db.commit()
-        await m.answer("Все запросы обнулены до 0.")
-        return
-
-    if name == "vosstAll":
-        db.execute("UPDATE users SET requests=?", (daily_max(),))
-        db.commit()
-        await m.answer(f"Всем выставлен дневной максимум: {daily_max()}.")
-        return
-
-    if name == "setZaprDn":
-        try:
-            n = int(ref)
-            assert n >= 0
-        except Exception:
-            await m.answer("Использование: /setZaprDn_30")
-            return
-        set_daily(n)
-        await m.answer(f"Дневной максимум: {n}. У кого остались прошлые запросы — не обновляются.")
-        return
-
-    if name == "m":
-        if arg:   # личное сообщение
-            tid = resolve(arg)
-            text = rest.strip()
-            if tid is None or not text:
-                await m.answer("Использование: /m_@юзер текст  (или /m_ID текст)")
-                return
-            targets = [tid]
-        else:
-            text = rest.strip()
-            if not text:
-                await m.answer("Использование: /m текст  — рассылка всем.")
-                return
-            targets = [r["user_id"] for r in db.execute("SELECT user_id FROM users WHERE banned=0")]
-        sent = []
-        for tid in targets:
-            try:
-                msg = await bot.send_message(tid, text, parse_mode=None)
-                sent.append((tid, msg.message_id))
-            except Exception:
-                pass
-            await asyncio.sleep(0.04)
-        bid = uuid.uuid4().hex[:8]
-        BROADCASTS[bid] = sent
-        await m.answer(f"Отправлено: {len(sent)} из {len(targets)}.",
-                       reply_markup=kb([[btn("Отозвать", f"bc:{bid}")]]))
-        return
-
-    if name == "plus":
-        u_ref, n = split_user_num(arg, rest)
-        tid = resolve(u_ref) if u_ref else None
-        if tid is None or n is None:
-            await m.answer("Использование: /plus_@юзер_5")
-            return
-        add_requests(tid, n)
-        try:
-            await bot.send_message(tid, f"Запросы пополнены\n\n+ {n} {pe('REQ')}")
-        except Exception:
-            pass
-        await m.answer(f"{user_label(tid)}: +{n}. Теперь: {get_user(tid)['requests']}.")
-        return
-
-    # команды с одним пользователем
-    tid = resolve(ref)
-    if tid is None:
-        await m.answer("Пользователь не найден. Он должен хотя бы раз запустить бота (или укажите числовой ID).")
-        return
-    lab = user_label(tid)
-    if name == "setOtvetchik":
-        upd(tid, otvetchik=1)
-        await m.answer(f"{lab} назначен ответчиком.")
-        try:
-            await bot.send_message(tid, "Вы назначены ответчиком. Теперь запросы будут приходить вам.")
-        except Exception:
-            pass
-    elif name == "UnSetOtvetchik":
-        upd(tid, otvetchik=0)
-        PENDING.pop(tid, None)
-        await m.answer(f"{lab} больше не ответчик.")
-    elif name == "obn":
-        upd(tid, requests=0)
-        await m.answer(f"{lab}: запросы = 0.")
-    elif name == "obnDn":
-        upd(tid, requests=daily_max())
-        await m.answer(f"{lab}: запросы = {daily_max()}.")
-    elif name == "ban":
-        if tid in ADMINS:
-            await m.answer("Админов нельзя забанить.")
-            return
-        upd(tid, banned=1)
-        await m.answer(f"{lab} забанен.")
-    elif name == "unban":
-        upd(tid, banned=0)
-        await m.answer(f"{lab} разбанен.")
+# ---------- главное меню ----------
+async def show_main(note: str = ""):
+    text = (f"<b>Главное меню</b>\n\nУведомления: {onoff(S['notify'])}\n"
+            f"Автоответ: {onoff(S['auto'])}\nВечный онлайн: {onoff(S['online'])}")
+    if note:
+        text += f"\n\n{note}"
+    await show(text, kb(
+        [("🛒 Новая накрутка", "new"), ("📦 Заказы", "orders")],
+        [("💰 Баланс", "balance"), ("👤 Профиль", "profile")],
+        [("📥 Входящие", "inbox"), ("⚙️ Настройки", "settings")],
+        [("⏹ Остановить бота", "stop")],
+    ))
 
 
-@router.callback_query(F.data.startswith("bc:"))
-async def bc_cb(c: CallbackQuery, bot: Bot):
-    if c.from_user.id not in ADMINS:
-        await c.answer()
-        return
-    items = BROADCASTS.pop(c.data[3:], None)
-    if items is None:
-        await c.answer("Нечего отзывать (уже отозвано или бот перезапускался).", show_alert=True)
-        return
-    n = 0
-    for chat, mid in items:
-        try:
-            await bot.delete_message(chat, mid)
-            n += 1
-        except Exception:
-            pass
-    await safe_edit(bot, c.message.chat.id, c.message.message_id, f"Сообщение отозвано: {n} из {len(items)}.")
+@r.message(CommandStart())
+async def start(m: Message, state: FSMContext):
+    await state.clear()
+    await del_msg(m)
+    await show_main()
+
+
+@r.callback_query(F.data == "menu")
+async def menu(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show_main()
     await c.answer()
 
 
-# ───────────────────────── ИМПОРТ БАЗЫ ─────────────────────────
-@router.message(F.document)
-async def on_document(m: Message, bot: Bot):
-    uid = m.from_user.id
-    if uid in ADMINS and (uid in IMPORT_WAIT or (m.caption or "").lower().startswith("/importbd")):
-        IMPORT_WAIT.discard(uid)
-        try:
-            f = await bot.get_file(m.document.file_id)
-            buf = await bot.download_file(f.file_path)
-            import_db(json.loads(buf.read().decode("utf-8")))
-            await m.answer("База данных обновлена.")
-        except Exception as e:
-            await m.answer(f"Не удалось импортировать: {esc(str(e))}")
-        return
-    await m.answer("Принимаются только текстовые запросы.")
+# ---------- настройки ----------
+async def show_settings():
+    await show("<b>Настройки</b>", kb(
+        [(f"🔔 Уведомления: {onoff(S['notify'])}", "t_notify")],
+        [(f"🤖 Автоответ: {onoff(S['auto'])}", "t_auto")],
+        [(f"🟢 Вечный онлайн: {onoff(S['online'])}", "t_online")],
+        [("✏️ Текст автоответа", "auto_text")],
+        back_row()))
 
 
-# ───────────────────────── ОТВЕТ НА ЗАПРОС ─────────────────────────
-@router.message(F.text, lambda m: m.from_user.id in PENDING)
-async def on_answer(m: Message, bot: Bot):
-    uid = m.from_user.id
-    rid, target = PENDING[uid]
-    req = REQS.get(target)
-    if not req or req["rid"] != rid or req["status"] != "answering":
-        PENDING.pop(uid, None)
-        await m.answer("Этот запрос уже закрыт.")
-        return
-    ans = m.text.strip()
-    if len(ans) > ANSWER_MAX:
-        await m.answer(f"Слишком длинный ответ (максимум {ANSWER_MAX} символов).")
-        return
-    text = (f"{pe('DONE')} Запрос успешно обработан. Ответ ниже.\n\n<blockquote>{esc(ans)}</blockquote>\n\n"
-            f"Вы можете оценить ответ снизу")
+@r.callback_query(F.data == "settings")
+async def settings(c: CallbackQuery):
+    await show_settings()
+    await c.answer()
+
+
+@r.callback_query(F.data.in_({"t_notify", "t_auto", "t_online"}))
+async def toggles(c: CallbackQuery):
+    key = {"t_notify": "notify", "t_auto": "auto", "t_online": "online"}[c.data]
+    S[key] = not S[key]
+    save()
+    await show_settings()
+    await c.answer()
+
+
+class AutoText(StatesGroup):
+    text = State()
+
+
+@r.callback_query(F.data == "auto_text")
+async def auto_text_start(c: CallbackQuery, state: FSMContext):
+    await state.set_state(AutoText.text)
+    await show(f"Текущий автоответ:\n<i>{e(S['auto_text'])}</i>\n\nОтправьте новый текст.",
+               kb(back_row("settings", "✖️ Отмена")))
+    await c.answer()
+
+
+@r.message(AutoText.text, F.text)
+async def auto_text_save(m: Message, state: FSMContext):
+    S["auto_text"] = m.text
+    save()
+    await state.clear()
+    await del_msg(m)
+    await show_settings()
+
+
+# ---------- остановка ----------
+@r.callback_query(F.data == "stop")
+async def stop_ask(c: CallbackQuery):
+    await show("⏹ <b>Остановить бота?</b>\n\nУведомления, автоответ и онлайн перестанут работать.",
+               kb([("✅ Да, остановить", "stop_yes"), ("✖️ Нет", "menu")]))
+    await c.answer()
+
+
+@r.callback_query(F.data == "stop_yes")
+async def stop_yes(c: CallbackQuery):
+    await show("⏹ Бот остановлен. Чтобы запустить снова, стартуйте его на хосте.",
+               InlineKeyboardMarkup(inline_keyboard=[]))
+    await c.answer()
+    save()
+    await bot.session.close()
+    os._exit(0)
+
+
+# ---------- профили и баланс ----------
+@r.callback_query(F.data == "balance")
+async def balance(c: CallbackQuery):
+    await c.answer()
     try:
-        await bot.send_message(target, text, reply_markup=rate_kb(uid))
-    except Exception:
-        await m.answer("Не удалось доставить ответ пользователю.")
-        return
-    PENDING.pop(uid, None)
-    req["status"] = "done"
-    req["answer"] = ans
-    who = user_label(uid)
-    req["marks"].append(f"{pe('CHECK')} Ответ отправлен ({who})")
-    await refresh_admin_msgs(bot, req)
-    await refresh_user_stage(bot, target)
-    tu = get_user(target)
-    report = (f"{pe('ADMREQ')} Ответ от {who} на запрос пользователя ({user_link(tu)})\n\n"
-              f"<blockquote>{esc(req['text'])}</blockquote>\n\nОтвет:\n<blockquote>{esc(ans)}</blockquote>")
-    for a in ADMINS:
-        if a != uid:
-            try:
-                await bot.send_message(a, report)
-            except Exception:
-                pass
-    await m.answer("Ответ отправлен.")
+        d = await smm(action="balance")
+        text = err_of(d) and f"Ошибка: {e(err_of(d))}" or \
+            f"<b>Баланс накрутки</b>\n\n{e(d.get('balance'))} {e(d.get('currency'))}"
+    except Exception as ex:
+        text = f"Не удалось получить баланс:\n<code>{e(clean(ex))}</code>"
+    await show(text, kb(back_row()))
 
 
-@router.callback_query(F.data.startswith("r:"))
-async def rate_cb(c: CallbackQuery, bot: Bot):
+@r.callback_query(F.data == "profile")
+async def profile(c: CallbackQuery):
+    await c.answer()
     try:
-        _, idx, answerer = c.data.split(":")
-        idx, answerer = int(idx), int(answerer)
-    except Exception:
-        await c.answer()
-        return
-    key = (c.message.chat.id, c.message.message_id)
-    if key in RATING_LOCK:
-        await c.answer("Оценка уже выставлена")
-        return
-    RATING_LOCK.add(key)
+        me = await pk.account.me()
+        p = await pk.account.profile()
+        text = (f"<b>Профиль Playerok</b>\n\n{e(me.username)}\n"
+                f"Рейтинг: {e(p.rating)} ({e(p.reviews_count)} отзывов)\n"
+                f"Доступно: {e(p.balance.available)}\n"
+                f"В ожидании: {e(p.balance.pending_income)}")
+    except Exception as ex:
+        text = f"Не удалось получить профиль:\n<code>{e(clean(ex))}</code>"
+    await show(text, kb(back_row()))
+
+
+# ---------- входящие и ответ ----------
+class Reply(StatesGroup):
+    text = State()
+
+
+@r.callback_query(F.data == "inbox")
+async def inbox(c: CallbackQuery):
+    if not INBOX:
+        await show("<b>Входящие</b>\n\nПока пусто.", kb(back_row()))
+        return await c.answer()
+    lines, rows = ["<b>Входящие</b>\n"], []
+    for i, (chat_id, who, text) in enumerate(reversed(INBOX), 1):
+        lines.append(f"{i}. <b>{e(who)}</b>: {e(text[:80])}")
+        rows.append([(f"↩️ Ответить {i}", f"r:{chat_id}")])
+    rows.append(back_row())
+    await show("\n".join(lines), kb(*rows))
+    await c.answer()
+
+
+@r.callback_query(F.data.startswith("r:"))
+async def reply_start(c: CallbackQuery, state: FSMContext):
+    await state.set_state(Reply.text)
+    await state.update_data(chat_id=c.data[2:])
+    await show("↩️ Напишите ответ покупателю одним сообщением.", kb(back_row("menu", "✖️ Отмена")))
+    await c.answer()
+
+
+@r.message(Reply.text, F.text)
+async def reply_send(m: Message, state: FSMContext):
+    chat_id = (await state.get_data())["chat_id"]
+    await state.clear()
+    await del_msg(m)
     try:
-        await bot.edit_message_text(text=c.message.html_text + f"\n\nВаша оценка: {RATES[idx]}",
-                                    chat_id=key[0], message_id=key[1], reply_markup=None)
-    except Exception as e:
-        logging.warning("rate edit: %s", e)
-    await c.answer("Спасибо за оценку!")
-    for a in ADMINS:
-        try:
-            await bot.send_message(a, f"Отзыв на ответчика {user_label(answerer)}: {RATES[idx]}")
-        except Exception:
-            pass
+        OUT.add((chat_id, m.text))
+        await pk.chats.send_message(chat_id, text=m.text)
+        await show_main("✅ Ответ отправлен.")
+    except Exception as ex:
+        await show_main(f"⚠️ Ошибка отправки: <code>{e(clean(ex))}</code>")
 
 
-# ───────────────────────── КНОПКИ АДМИНА / ОТВЕТЧИКА ─────────────────────────
-@router.callback_query(F.data.startswith("a:"))
-async def admin_cb(c: CallbackQuery, bot: Bot):
-    cid = c.from_user.id
-    is_admin = cid in ADMINS
-    cu = get_user(cid)
-    is_ota = bool(cu and cu["otvetchik"])
-    if not (is_admin or is_ota):
-        await c.answer()
+# ---------- накрутка: выбор услуги ----------
+class Order(StatesGroup):
+    search = State()
+    link = State()
+    qty = State()
+
+
+async def load_services(force=False):
+    if not force and CACHE["svc"] and time.time() - CACHE["t"] < 600:
         return
+    data = await smm(action="services")
+    if not isinstance(data, list):
+        raise RuntimeError(clean(str(data)[:200]))
+    CACHE["svc"] = {int(s["service"]): s for s in data}
+    CACHE["cats"] = sorted({s.get("category") or "Без категории" for s in data})
+    CACHE["t"] = time.time()
+
+
+def nav(page, last, prefix):
+    row = []
+    if page > 0:
+        row.append(("◀️", f"{prefix}:{page - 1}"))
+    row.append((f"{page + 1}/{last + 1}", "noop"))
+    if page < last:
+        row.append(("▶️", f"{prefix}:{page + 1}"))
+    return row
+
+
+@r.callback_query(F.data == "noop")
+async def noop(c: CallbackQuery):
+    await c.answer()
+
+
+@r.callback_query(F.data == "new")
+async def new_order(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show_cats(0)
+    await c.answer()
+
+
+@r.callback_query(F.data.startswith("cp:"))
+async def cat_page(c: CallbackQuery):
+    await show_cats(int(c.data[3:]))
+    await c.answer()
+
+
+async def show_cats(page: int):
     try:
-        _, act, rid, uid = c.data.split(":")
-        uid = int(uid)
-    except Exception:
-        await c.answer()
-        return
-    req = REQS.get(uid)
-    if req and req["rid"] != rid:
-        req = None
+        await load_services()
+    except Exception as ex:
+        return await show(f"Не удалось загрузить услуги:\n<code>{e(clean(ex))}</code>",
+                          kb(back_row()))
+    cats = CACHE["cats"]
+    counts = Counter((s.get("category") or "Без категории") for s in CACHE["svc"].values())
+    last = max(0, (len(cats) - 1) // PER)
+    page = min(page, last)
+    rows = [[(f"{cats[i][:38]} ({counts[cats[i]]})", f"ct:{i}")]
+            for i in range(page * PER, min(len(cats), (page + 1) * PER))]
+    rows.append(nav(page, last, "cp"))
+    rows.append([("🔎 Поиск услуги", "search")])
+    rows.append(back_row())
+    await show("<b>Выберите категорию накрутки</b>", kb(*rows))
 
-    if act in ("ban", "unb", "zero"):
-        if not is_admin:
-            await c.answer("Только для главных админов", show_alert=True)
-            return
-        if act == "ban":
-            if uid in ADMINS:
-                await c.answer("Админов нельзя забанить", show_alert=True)
-                return
-            upd(uid, banned=1)
-            await c.answer("Пользователь забанен")
-        elif act == "unb":
-            upd(uid, banned=0)
-            await c.answer("Пользователь разбанен")
+
+@r.callback_query(F.data.startswith("ct:"))
+async def pick_cat(c: CallbackQuery):
+    name = CACHE["cats"][int(c.data[3:])]
+    ids = [sid for sid, s in CACHE["svc"].items()
+           if (s.get("category") or "Без категории") == name]
+    CACHE["list"] = {"ids": ids, "title": name, "back": f"cp:0", "page": 0}
+    await show_services(0)
+    await c.answer()
+
+
+@r.callback_query(F.data.startswith("lp:"))
+async def list_page(c: CallbackQuery):
+    await show_services(int(c.data[3:]))
+    await c.answer()
+
+
+async def show_services(page: int):
+    L = CACHE["list"]
+    ids = L["ids"]
+    last = max(0, (len(ids) - 1) // PER)
+    page = min(page, last)
+    L["page"] = page
+    rows = []
+    for sid in ids[page * PER:(page + 1) * PER]:
+        s = CACHE["svc"][sid]
+        rows.append([(f"{s['name'][:30]} · {s['rate']}/1k", f"sv:{sid}")])
+    rows.append(nav(page, last, "lp"))
+    rows.append(back_row(L["back"]))
+    await show(f"<b>{e(L['title'][:60])}</b>\nУслуг: {len(ids)}", kb(*rows))
+
+
+@r.callback_query(F.data == "search")
+async def search_ask(c: CallbackQuery, state: FSMContext):
+    await state.set_state(Order.search)
+    await show("🔎 Введите слово для поиска (например: <i>просмотры</i>, <i>instagram</i>).",
+               kb(back_row("new", "✖️ Отмена")))
+    await c.answer()
+
+
+@r.message(Order.search, F.text)
+async def search_do(m: Message, state: FSMContext):
+    q = m.text.strip().lower()
+    await del_msg(m)
+    await state.clear()
+    try:
+        await load_services()
+    except Exception as ex:
+        return await show(f"Ошибка:\n<code>{e(clean(ex))}</code>", kb(back_row()))
+    ids = [sid for sid, s in CACHE["svc"].items()
+           if q in s["name"].lower() or q in (s.get("category") or "").lower()][:80]
+    if not ids:
+        return await show(f"По запросу «{e(q)}» ничего не найдено.",
+                          kb([("🔎 Искать снова", "search")], back_row("new")))
+    CACHE["list"] = {"ids": ids, "title": f"Поиск: {q}", "back": "new", "page": 0}
+    await show_services(0)
+
+
+@r.callback_query(F.data.startswith("sv:"))
+async def service_info(c: CallbackQuery):
+    sid = int(c.data[3:])
+    s = CACHE["svc"].get(sid)
+    if not s:
+        await c.answer("Услуга не найдена, обновите список", show_alert=True)
+        return
+    text = (f"<b>{e(s['name'])}</b>\n{e(s.get('category', ''))}\n\n"
+            f"Цена за 1000: {e(s['rate'])}\nМин: {e(s['min'])}  Макс: {e(s['max'])}\n"
+            f"Рефилл: {'да' if s.get('refill') else 'нет'}  "
+            f"Отмена: {'да' if s.get('cancel') else 'нет'}")
+    await show(text, kb([("➡️ Заказать", f"go:{sid}")],
+                        back_row(f"lp:{CACHE['list']['page']}")))
+    await c.answer()
+
+
+# ---------- накрутка: ссылка, количество, подтверждение ----------
+@r.callback_query(F.data.startswith("go:"))
+async def order_link_ask(c: CallbackQuery, state: FSMContext):
+    sid = int(c.data[3:])
+    await state.set_state(Order.link)
+    await state.update_data(sid=sid)
+    await show("🔗 Отправьте ссылку на объект накрутки (пост, видео, профиль).",
+               kb(back_row(f"sv:{sid}", "✖️ Отмена")))
+    await c.answer()
+
+
+def qty_text(s, note=""):
+    t = (f"🔢 <b>Сколько нужно?</b>\n\n{e(s['name'])}\n"
+         f"Допустимо: от {s['min']} до {s['max']}\nНапишите число или выберите кнопкой.")
+    return t + (f"\n\n⚠️ {note}" if note else "")
+
+
+def qty_kb(s, sid):
+    lo, hi = int(s["min"]), int(s["max"])
+    opts = sorted({n for n in (lo, 100, 500, 1000, 2000, 5000, 10000, hi) if lo <= n <= hi})
+    btns = [(str(n), f"q:{n}") for n in opts][:8]
+    rows = [btns[i:i + 4] for i in range(0, len(btns), 4)]
+    rows.append(back_row(f"sv:{sid}", "✖️ Отмена"))
+    return kb(*rows)
+
+
+@r.message(Order.link, F.text)
+async def order_link(m: Message, state: FSMContext):
+    link = m.text.strip()
+    await del_msg(m)
+    sid = (await state.get_data())["sid"]
+    s = CACHE["svc"][sid]
+    await state.update_data(link=link)
+    await state.set_state(Order.qty)
+    await show(qty_text(s), qty_kb(s, sid))
+
+
+@r.message(Order.qty, F.text)
+async def order_qty_text(m: Message, state: FSMContext):
+    await del_msg(m)
+    sid = (await state.get_data())["sid"]
+    s = CACHE["svc"][sid]
+    try:
+        n = int(m.text.replace(" ", ""))
+    except ValueError:
+        return await show(qty_text(s, "Нужно целое число."), qty_kb(s, sid))
+    if not int(s["min"]) <= n <= int(s["max"]):
+        return await show(qty_text(s, f"Вне диапазона {s['min']}–{s['max']}."), qty_kb(s, sid))
+    await state.update_data(qty=n)
+    await show_confirm(state)
+
+
+@r.callback_query(Order.qty, F.data.startswith("q:"))
+async def order_qty_btn(c: CallbackQuery, state: FSMContext):
+    await state.update_data(qty=int(c.data[2:]))
+    await show_confirm(state)
+    await c.answer()
+
+
+async def show_confirm(state: FSMContext):
+    d = await state.get_data()
+    s = CACHE["svc"][d["sid"]]
+    cost = float(s["rate"]) * d["qty"] / 1000
+    text = (f"<b>Проверьте заказ</b>\n\n{e(s['name'])}\n🔗 {e(d['link'])}\n"
+            f"Количество: <b>{d['qty']}</b>\nПримерная стоимость: <b>{cost:.4f}</b>")
+    await show(text, kb([("✅ Создать заказ", "create")],
+                        [("🔢 Изменить количество", f"go2:{d['sid']}"), ("✖️ Отмена", "menu")]))
+
+
+@r.callback_query(F.data.startswith("go2:"))
+async def change_qty(c: CallbackQuery, state: FSMContext):
+    sid = int(c.data[4:])
+    s = CACHE["svc"][sid]
+    await state.set_state(Order.qty)
+    await show(qty_text(s), qty_kb(s, sid))
+    await c.answer()
+
+
+@r.callback_query(F.data == "create")
+async def create_order(c: CallbackQuery, state: FSMContext):
+    d = await state.get_data()
+    if "sid" not in d or "qty" not in d:
+        await c.answer("Сессия устарела, начните заново", show_alert=True)
+        return await show_main()
+    await c.answer("Создаю…")
+    s = CACHE["svc"][d["sid"]]
+    await state.clear()
+    try:
+        res = await smm(action="add", service=d["sid"], link=d["link"], quantity=d["qty"])
+    except Exception as ex:
+        return await show(f"⚠️ Ошибка запроса:\n<code>{e(clean(ex))}</code>", kb(back_row()))
+    if err_of(res) or not isinstance(res, dict) or "order" not in res:
+        return await show(f"⚠️ Заказ не создан:\n<code>{e(clean(err_of(res) or res))}</code>",
+                          kb(back_row()))
+    ORDERS.append({"id": res["order"], "name": s["name"], "link": d["link"], "qty": d["qty"],
+                   "refill": bool(s.get("refill")), "cancel": bool(s.get("cancel")),
+                   "t": int(time.time())})
+    save()
+    await show(f"✅ <b>Заказ #{res['order']} создан</b>\n\n{e(s['name'])}\nКоличество: {d['qty']}",
+               kb([("📊 Статус", f"o:{res['order']}")],
+                  [("🛒 Ещё накрутка", "new"), ("⬅️ Меню", "menu")]))
+
+
+# ---------- заказы ----------
+@r.callback_query(F.data == "orders")
+async def orders(c: CallbackQuery):
+    if not ORDERS:
+        await show("<b>Заказы</b>\n\nПока нет заказов.", kb(back_row()))
+        return await c.answer()
+    rows = [[(f"#{o['id']} · {o['name'][:22]} · {o['qty']}", f"o:{o['id']}")]
+            for o in reversed(ORDERS[-10:])]
+    rows.append(back_row())
+    await show("<b>Последние заказы</b>", kb(*rows))
+    await c.answer()
+
+
+def find_order(oid):
+    return next((o for o in ORDERS if str(o["id"]) == str(oid)), None)
+
+
+@r.callback_query(F.data.startswith("o:"))
+async def order_detail(c: CallbackQuery):
+    oid = c.data[2:]
+    o = find_order(oid)
+    if not o:
+        await c.answer("Заказ не найден", show_alert=True)
+        return
+    await c.answer()
+    try:
+        d = await smm(action="status", order=oid)
+        if isinstance(d, dict) and "status" in d:
+            st = (f"{STATUS.get(d['status'], d['status'])}\nОсталось: {e(d.get('remains'))}\n"
+                  f"Старт: {e(d.get('start_count'))}\nСписано: {e(d.get('charge'))} "
+                  f"{e(d.get('currency'))}")
         else:
-            upd(uid, requests=daily_max())
-            await c.answer(f"Запросы пользователя: {daily_max()}", show_alert=True)
-        if req:
-            await refresh_admin_msgs(bot, req)
-        else:
-            try:
-                await c.message.edit_reply_markup(reply_markup=admin_kb(rid, uid, True))
-            except Exception:
-                pass
-        return
-
-    if act == "clr":
-        if req:
-            for e in req["admin_msgs"]:
-                if e["chat"] == c.message.chat.id and e["id"] == c.message.message_id:
-                    e["cleared"] = True
-        try:
-            await c.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await c.answer()
-        return
-
-    if not req:
-        await c.answer("Запрос не найден (бот перезапускался или запрос устарел).", show_alert=True)
-        return
-    if req["status"] not in ("search", "answering"):
-        await c.answer("Запрос уже закрыт или обработан.", show_alert=True)
-        return
-
-    if act == "ans":
-        if req["status"] == "answering" and req["answerer"] != cid:
-            await c.answer("На этот запрос уже отвечает другой человек.", show_alert=True)
-            return
-        req["status"] = "answering"
-        req["answerer"] = cid
-        PENDING[cid] = (req["rid"], uid)
-        await refresh_user_stage(bot, uid)
-        await c.answer()
-        await bot.send_message(cid, f"Отправьте ответ на запрос следующим сообщением (до {ANSWER_MAX} символов). "
-                                    f"Отмена — /cancel",
-                               reply_to_message_id=c.message.message_id)
-        return
-
-    if act in ("cn", "cr"):
-        prev = req["status"]
-        if prev == "answering" and req["answerer"]:
-            PENDING.pop(req["answerer"], None)
-        req["status"] = "del_admin"
-        req["stopped_at"] = prev
-        who = f"{'админ' if is_admin else 'ответчик'} {user_label(cid)}"
-        if act == "cr":
-            add_requests(uid, 1)
-            user_text = f"{pe('CLOSED')} Последний вопрос закрыт. Запрос возвращен."
-            req["marks"].append(f"{pe('MARK')} Запрос закрыт с возвратом ({who})")
-        else:
-            user_text = (f"{pe('CLOSED')} Последний вопрос закрыт в связи с нарушением. "
-                         f"Запрос не будет возвращен.")
-            req["marks"].append(f"{pe('MARK')} Запрос закрыт без возврата ({who})")
-        try:
-            await bot.send_message(uid, user_text)
-        except Exception:
-            pass
-        await refresh_admin_msgs(bot, req)
-        await refresh_user_stage(bot, uid)
-        await c.answer("Запрос закрыт")
+            st = e(clean(err_of(d) or d))
+    except Exception as ex:
+        st = f"Ошибка: {e(clean(ex))}"
+    text = (f"<b>Заказ #{e(oid)}</b>\n{e(o['name'])}\n🔗 {e(o['link'])}\n"
+            f"Заказано: {o['qty']}\n\n{st}")
+    rows = [[("🔄 Обновить", f"o:{oid}")]]
+    extra = []
+    if o.get("refill"):
+        extra.append(("♻️ Рефилл", f"rf:{oid}"))
+    if o.get("cancel"):
+        extra.append(("🚫 Отмена", f"cn:{oid}"))
+    if extra:
+        rows.append(extra)
+    rows.append(back_row("orders"))
+    await show(text, kb(*rows))
 
 
-# ───────────────────────── ЗАПРОС ПОЛЬЗОВАТЕЛЯ ─────────────────────────
-async def send_one(bot, req, chat_id, full, left):
-    u = get_user(req["uid"])
-    who = user_link(u) if (full or SHOW_USER_TO_OTVETCHIK) else "аноним"
-    base = (f"{pe('ADMREQ')} Запрос пользователя ({who})\n\n<blockquote>{esc(req['text'])}</blockquote>\n\n"
-            f"Дата запроса: {req['dt']}\n"
-            f"Запросов у пользователя осталось после этого запроса: {pe('REQ')} {left}")
+@r.callback_query(F.data.startswith("rf:"))
+async def order_refill(c: CallbackQuery):
+    oid = c.data[3:]
     try:
-        msg = await bot.send_message(chat_id, base, reply_markup=admin_kb(req["rid"], req["uid"], full))
-    except Exception as e:
-        logging.warning("send to %s failed: %s", chat_id, e)
-        return False
-    req["admin_msgs"].append({"chat": chat_id, "id": msg.message_id, "base": base, "full": full, "cleared": False})
-    return True
+        d = await smm(action="refill", order=oid)
+        msg = "♻️ Рефилл запрошен." if not err_of(d) else f"⚠️ {clean(err_of(d))}"
+    except Exception as ex:
+        msg = f"⚠️ {clean(ex)}"
+    await c.answer(msg[:180], show_alert=True)
 
 
-async def deliver_request(bot, req, left):
-    ots = [r["user_id"] for r in db.execute("SELECT user_id FROM users WHERE otvetchik=1 AND banned=0")]
-    random.shuffle(ots)
-    for oid in ots:                      # рандомный ответчик
-        if await send_one(bot, req, oid, False, left):
-            return True
-    ok = 0                               # нет ответчиков — главным админам
-    for aid in ADMINS:
-        if await send_one(bot, req, aid, True, left):
-            ok += 1
-    return ok > 0
+@r.callback_query(F.data.startswith("cn:"))
+async def order_cancel_ask(c: CallbackQuery):
+    oid = c.data[3:]
+    await show(f"🚫 Отменить заказ #{e(oid)}?",
+               kb([("✅ Да, отменить", f"cy:{oid}"), ("✖️ Нет", f"o:{oid}")]))
+    await c.answer()
 
 
-@router.message(F.text)
-async def on_request(m: Message, bot: Bot):
-    uid = m.from_user.id
-    u = get_user(uid)
-    if not u["captcha_ok"]:
-        await send_captcha(bot, uid)
+@r.callback_query(F.data.startswith("cy:"))
+async def order_cancel(c: CallbackQuery):
+    oid = c.data[3:]
+    try:
+        d = await smm(action="cancel", order=oid)
+        msg = "🚫 Заказ отменён." if not err_of(d) else f"⚠️ {clean(err_of(d))}"
+    except Exception as ex:
+        msg = f"⚠️ {clean(ex)}"
+    await c.answer(msg[:180], show_alert=True)
+    c.data = f"o:{oid}"
+    await order_detail(c)
+
+
+# ---------- чистим случайные сообщения ----------
+@r.message()
+async def stray(m: Message):
+    await del_msg(m)
+
+
+# ---------- события Playerok ----------
+def _text(event) -> str:
+    m = getattr(event, "message", None)
+    return str(getattr(m, "text", None) or getattr(event, "text", None) or "")
+
+
+def _who(event) -> str:
+    m = getattr(event, "message", None)
+    u = getattr(m, "user", None) or getattr(m, "author", None)
+    return str(getattr(u, "username", None) or "покупатель")
+
+
+@pk.on_message()
+async def on_pk_message(event):
+    chat_id = str(event.chat.id)
+    text = _text(event)
+    if not text:
         return
-    if u["otvetchik"]:
-        await m.answer("Ответчики не могут отправлять запросы.")
+    if (chat_id, text) in OUT:
+        OUT.discard((chat_id, text))
         return
-    text = m.text.strip()
-    if len(text) > MAX_LEN:
-        await m.answer(f"Запрос не более {MAX_LEN} символов. Сейчас: {len(text)}.")
-        return
-    old = REQS.get(uid)
-    if old and old["status"] in ("search", "answering"):
-        await m.answer("Пока на предыдущий запрос не ответили, новый отправить нельзя.")
-        return
-    if u["requests"] <= 0:
-        await m.answer("Запросы закончились.")
-        return
-
-    left = u["requests"] - 1
-    upd(uid, requests=left)
-    req = {"rid": uuid.uuid4().hex[:8], "uid": uid, "text": text, "status": "search", "stopped_at": None,
-           "ts": time.time(), "dt": datetime.now(MSK).strftime("%d.%m.%Y %H:%M:%S") + " (МСК)",
-           "answerer": None, "admin_msgs": [], "marks": []}
-    REQS[uid] = req
-    if not await deliver_request(bot, req, left):
-        REQS.pop(uid, None)
-        add_requests(uid, 1)
-        await m.answer("Сервис временно недоступен, запрос не потрачен. Попробуйте позже.")
-        return
-    await m.answer(f"{pe('SENT')} Запрос отправлен! Время ответа обычно занимает от 1 минуты до 24 часов.\n\n"
-                   f"Вы можете удалить запрос только если он на этапе рассмотрения.\n\n"
-                   f"Осталось {left} {pe('REQ')} запросов")
+    who = _who(event)
+    INBOX.append((chat_id, who, text))
+    if S["notify"]:
+        await bot.send_message(OWNER_ID, f"💬 <b>{e(who)}</b>\n{e(text)}",
+                               reply_markup=kb([("↩️ Ответить", f"r:{chat_id}")]))
+    if S["auto"] and time.time() - LAST_AUTO.get(chat_id, 0) > AUTO_COOLDOWN:
+        LAST_AUTO[chat_id] = time.time()
+        OUT.add((chat_id, S["auto_text"]))
+        try:
+            await pk.chats.send_message(chat_id, text=S["auto_text"])
+        except Exception:
+            logging.exception("autoreply failed")
 
 
-@router.message()
-async def on_other(m: Message):
-    await m.answer("Принимаются только текстовые запросы.")
-
-
-# ───────────────────────── АВТОУДАЛЕНИЕ ЧЕРЕЗ 24 ЧАСА ─────────────────────────
-async def expiry_loop(bot: Bot):
+async def online_loop():
+    """Вечный онлайн: регулярные запросы от имени аккаунта, пока включено в настройках."""
     while True:
-        await asyncio.sleep(60)
-        now = time.time()
-        for uid, req in list(REQS.items()):
+        if S["online"]:
             try:
-                if req["status"] == "search" and now - req["ts"] >= EXPIRE_SECONDS:
-                    req["status"] = "expired"
-                    req["stopped_at"] = "search"
-                    add_requests(uid, 1)
-                    req["marks"].append(f"{pe('MARK')} Запрос удалён автоматически (24 часа без реакции)")
-                    await refresh_admin_msgs(bot, req)
-                    await refresh_user_stage(bot, uid)
-                    try:
-                        await bot.send_message(uid, f"{pe('CLOSED')} Ваш запрос удалён автоматически: на него не "
-                                                    f"отреагировали за 24 часа. Запрос возвращен.")
-                    except Exception:
-                        pass
-            except Exception as e:
-                logging.warning("expiry error: %s", e)
+                await pk.account.me()
+            except Exception as ex:
+                logging.warning("online ping failed: %s", clean(ex))
+        await asyncio.sleep(60)
 
 
-# ───────────────────────── ЗАПУСК ─────────────────────────
 async def main():
+    global bot
+    load()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
-    dp.include_router(router)
-    dp.message.outer_middleware(Guard())
-    dp.callback_query.outer_middleware(Guard())
-    asyncio.create_task(expiry_loop(bot))
-    await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+    dp.include_router(r)
+    await asyncio.gather(dp.start_polling(bot), pk.start_polling(), online_loop())
 
 
 if __name__ == "__main__":
